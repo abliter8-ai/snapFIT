@@ -1,0 +1,80 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+
+// 16 rows x 8 kb-stripes = 128 threads (1 full Adreno X1-45 wave), ZERO barriers in loop!
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+struct A8Meta {
+    float sx;
+    int   sum_a;
+};
+
+layout(std430, binding = 0) readonly  buffer WBuf      { uint  w_data[]; };
+layout(std430, binding = 1) readonly  buffer SrowBuf   { float srow[];   };
+layout(std430, binding = 2) readonly  buffer A8Buf     { uvec4 a_q8[];   };
+layout(std430, binding = 3) readonly  buffer A8MetaBuf { A8Meta a_meta[]; };
+layout(std430, binding = 4) writeonly buffer OutBuf    { float out_y[];  };
+
+layout(push_constant) uniform PC {
+    uint  nt_count;
+    uint  kt_total;
+    uint  tiles_per_blk;
+    int   centre_x2;
+    float half_unit;
+} pc;
+
+shared float smem[8][16];
+
+uint dec_fq2_quad(uint tb, uint t, uint k0, uint k1) {
+    uint b  = (((t + 1u) * 8u) - 32u) & 511u;
+    uint i0 = b >> 5;
+    uint i1 = (i0 + 1u) & 15u;
+    uint sh = b & 31u;
+    uint w0 = w_data[tb + i0];
+    uint x  = (sh == 0u) ? w0 : ((w0 << sh) | (w_data[tb + i1] >> (32u - sh)));
+    uint A  = x * k0;
+    uint B  = x * k1;
+    return (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (B & 0x0F0F0F0Fu);
+}
+
+void main() {
+    uint nt = gl_WorkGroupID.x;
+    if (nt >= pc.nt_count) return;
+
+    uint r  = gl_LocalInvocationID.x; // 0..15 (row in tile)
+    uint ky = gl_LocalInvocationID.y; // 0..7  (kb stripe)
+
+    uint n_blk   = pc.kt_total / pc.tiles_per_blk;
+    uint nt_base = nt * pc.kt_total * 16u;
+    uint t0 = r * 4u;
+    float facc = 0.0;
+
+    for (uint kb = ky; kb < n_blk; kb += 8u) {
+        int acc = 0;
+        uint kt_base = kb * pc.tiles_per_blk;
+        for (uint sub = 0u; sub < pc.tiles_per_blk; ++sub) {
+            uint kt = kt_base + sub;
+            uint tb = nt_base + kt * 16u;
+            uvec4 xv = a_q8[kt];
+            uint q0 = dec_fq2_quad(tb, t0 + 0u, 0xA4B0A0D3u, 0xCA260199u);
+            uint q1 = dec_fq2_quad(tb, t0 + 1u, 0x56A38BFBu, 0xE0A3BAE7u);
+            uint q2 = dec_fq2_quad(tb, t0 + 2u, 0x67BC822Du, 0x30541CA5u);
+            uint q3 = dec_fq2_quad(tb, t0 + 3u, 0xED744423u, 0x6764AA37u);
+            acc = dotPacked4x8AccSatEXT(int(q0), int(xv.x), acc);
+            acc = dotPacked4x8AccSatEXT(int(q1), int(xv.y), acc);
+            acc = dotPacked4x8AccSatEXT(int(q2), int(xv.z), acc);
+            acc = dotPacked4x8AccSatEXT(int(q3), int(xv.w), acc);
+        }
+        A8Meta m = a_meta[kb];
+        facc += float((acc * 2) - (pc.centre_x2 * m.sum_a)) * m.sx;
+    }
+
+    smem[ky][r] = facc;
+    barrier();
+    if (ky == 0u) {
+        float sum = smem[0][r] + smem[1][r] + smem[2][r] + smem[3][r]
+                  + smem[4][r] + smem[5][r] + smem[6][r] + smem[7][r];
+        uint row = nt * 16u + r;
+        out_y[row] = sum * (pc.half_unit * srow[row]);
+    }
+}

@@ -1,0 +1,72 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+
+// 16 rows x 8 kb-stripes = 128 threads, 128-bit uvec4 coalesced loads, ZERO barriers in loop!
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+struct A8Meta {
+    float sx;
+    int   sum_a;
+};
+
+layout(std430, binding = 0) readonly  buffer WBuf      { uvec4 w_u4[];   };
+layout(std430, binding = 1) readonly  buffer SrowBuf   { float srow[];   };
+layout(std430, binding = 2) readonly  buffer A8Buf     { uvec4 a_q8[];   };
+layout(std430, binding = 3) readonly  buffer A8MetaBuf { A8Meta a_meta[]; };
+layout(std430, binding = 4) writeonly buffer OutBuf    { float out_y[];  };
+
+layout(push_constant) uniform PC {
+    uint  nt_count;
+    uint  kt_total;
+    uint  tiles_per_blk;
+    int   centre_x2;
+    float half_unit;
+} pc;
+
+shared float smem[8][16];
+
+void main() {
+    uint nt = gl_WorkGroupID.x;
+    if (nt >= pc.nt_count) return;
+
+    uint r  = gl_LocalInvocationID.x; // 0..15
+    uint ky = gl_LocalInvocationID.y; // 0..7
+
+    // PLAIN6: 192 B/tile = 12 uvec4/tile (8 uvec4 lo4 + 4 uvec4 hi2)
+    uint lo_idx = r >> 1;
+    uint hi_idx = 8u + (r >> 2);
+    uint lo_sh  = (r & 1u) * 4u;
+    uint hi_sh  = (r & 3u) * 2u;
+
+    uint n_blk   = pc.kt_total / pc.tiles_per_blk;
+    uint nt_base = nt * pc.kt_total * 12u;
+    float facc   = 0.0;
+
+    for (uint kb = ky; kb < n_blk; kb += 8u) {
+        int acc = 0;
+        uint kt_base = kb * pc.tiles_per_blk;
+        for (uint sub = 0u; sub < pc.tiles_per_blk; ++sub) {
+            uint kt = kt_base + sub;
+            uint tb = nt_base + kt * 12u;
+            uvec4 lo = (w_u4[tb + lo_idx] >> lo_sh) & uvec4(0x0F0F0F0Fu);
+            uvec4 hi = ((w_u4[tb + hi_idx] >> hi_sh) & uvec4(0x03030303u)) << 4;
+            uvec4 q  = lo | hi;
+            uvec4 xv = a_q8[kt];
+            acc = dotPacked4x8AccSatEXT(int(q.x), int(xv.x), acc);
+            acc = dotPacked4x8AccSatEXT(int(q.y), int(xv.y), acc);
+            acc = dotPacked4x8AccSatEXT(int(q.z), int(xv.z), acc);
+            acc = dotPacked4x8AccSatEXT(int(q.w), int(xv.w), acc);
+        }
+        A8Meta m = a_meta[kb];
+        facc += float((acc * 2) - (pc.centre_x2 * m.sum_a)) * m.sx;
+    }
+
+    smem[ky][r] = facc;
+    barrier();
+    if (ky == 0u) {
+        float sum = smem[0][r] + smem[1][r] + smem[2][r] + smem[3][r]
+                  + smem[4][r] + smem[5][r] + smem[6][r] + smem[7][r];
+        uint row = nt * 16u + r;
+        out_y[row] = sum * (pc.half_unit * srow[row]);
+    }
+}

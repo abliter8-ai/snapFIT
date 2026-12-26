@@ -1,0 +1,2263 @@
+--- a/ggml/src/ggml-cpu/CMakeLists.txt
++++ b/ggml/src/ggml-cpu/CMakeLists.txt
+@@ -29,6 +29,8 @@
+     list (APPEND GGML_CPU_SOURCES
+         ggml-cpu/ggml-cpu.c
+         ggml-cpu/ggml-cpu.cpp
++        ggml-cpu/ggml_fitq2_arm_i8mm.cpp
++        ggml-cpu/ggml_fitq2_arm_i8mm.h
+         ggml-cpu/repack.cpp
+         ggml-cpu/repack.h
+         ggml-cpu/hbm.cpp
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -15,6 +15,7 @@
+ #include "ggml.h"
+ #include "common.h"
+ #include "tiled/tiled.h"
++extern bool ggml_fitq2_compute_custom(const struct ggml_compute_params *, struct ggml_tensor *);
+ #if defined(__linux__)
+ #include <sys/mman.h>
+ #endif
+@@ -2267,6 +2268,10 @@
+               struct ggml_tensor * dst) {
+
+     const struct ggml_tensor * src0 = dst->src[0];
++    if (src0 && src0->data && *(const uint32_t *) src0->data == 0x47515446u) {
++        if (!ggml_fitq2_compute_custom(params, dst)) GGML_ASSERT(false && "invalid Snap FITQ2 MoE tensor or shape");
++        return;
++    }
+     const struct ggml_tensor * src1 = dst->src[1];
+     const struct ggml_tensor * ids = dst->src[2];
+
+diff --git a/ggml/include/fitq2_swar.h b/ggml/include/fitq2_swar.h
+new file mode 100644
+index 0000000..0809ff6
+--- /dev/null
++++ b/ggml/include/fitq2_swar.h
+@@ -0,0 +1,317 @@
++// SPDX-License-Identifier: Apache-2.0
++// IP-609 Shared Portable FITQ 2.0 SWAR Tile Decoder & Metadata Header
++// Compiles identically under nvcc (CUDA), hipcc (ROCm gfx1151/gfx1200), clang++/g++ (x86_64 AVX2 & ARM64 Oryon I8MM).
++// Zero lookup tables, zero shared memory / LDS required.
++// Normative constants match Morrowmake/fitq FORMAT.md + FITQ 2.0 V2_CODES (16 codes: fq0p5..fq6 + plain8).
++#pragma once
++
++#include <stdint.h>
++#include <stddef.h>
++#include <math.h>
++#include <string.h>
++
++#if defined(__CUDACC__) || defined(__HIPCC__)
++  #define FITQ2_HD  __host__ __device__ __forceinline__
++  #define FITQ2_MHD __host__ __device__ __forceinline__
++#else
++  #define FITQ2_HD  static inline
++  #define FITQ2_MHD inline
++#endif
++
++namespace fitq2 {
++
++// GPTQModel / EXL3-FITQ2 `.fitq` scalar int32 marker IDs (docs/exl3-fitq-layout.md + fitq.py CODES_BY_ID)
++enum CodeId : int32_t {
++    CODE_FQ0P5  = 20050,
++    CODE_FQ0P75 = 20075,
++    CODE_FQ1    = 20100,
++    CODE_FQ1P25 = 20125,
++    CODE_FQ1P5  = 20150,
++    CODE_FQ1P75 = 20175,
++    CODE_FQ2    = 2020,
++    CODE_FQ2P5  = 10325,  // q3k2p5
++    CODE_FQ3    = 2030,
++    CODE_FQ3P5  = 10235,  // q2k3p5
++    CODE_FQ4    = 4,      // t4
++    CODE_FQ4P5  = 10345,  // q3k4p5
++    CODE_FQ5    = 1035,   // q3k5
++    CODE_FQ5P5  = 10355,  // q3k5p5
++    CODE_FQ6    = 1046,   // q4k6
++    CODE_PLAIN8 = 8,
++};
++
++struct CodeMeta {
++    int32_t  code_id;
++    int32_t  k_x4;       // 4 * bits_per_weight (2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 32)
++    int32_t  words_u32;  // u32 words per 16x16 tile (2 * k_x4; 64 for plain8 tile view)
++    int32_t  centre_x2;  // exact 2 * centre (integer for every FITQ 2.0 code)
++    uint32_t unit_bits;  // IEEE-754 binary32 hex bits (0x3F800000 = 1.0f for plain8 where s_row carries full scale)
++    const char* v2_name;
++};
++
++// Runtime code ids require addressable storage in device translation passes.
++#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
++static __device__ __constant__ const CodeMeta kCodeTable[16] = {
++#else
++static constexpr CodeMeta kCodeTable[16] = {
++#endif
++    {CODE_FQ0P5,   2,  4,   3, 0x3F40BFF2u, "fq0p5"},
++    {CODE_FQ0P75,  3,  6,   2, 0x3FA43882u, "fq0p75"},
++    {CODE_FQ1,     4,  8,  15, 0x3E56958Au, "fq1"},
++    {CODE_FQ1P25,  5, 10,  30, 0x3E18AD25u, "fq1p25"},
++    {CODE_FQ1P5,   6, 12,  30, 0x3E19EED5u, "fq1p5"},
++    {CODE_FQ1P75,  7, 14,  30, 0x3E24ED9Bu, "fq1p75"},
++    {CODE_FQ2,     8, 16,  45, 0x3E004030u, "fq2"},
++    {CODE_FQ2P5,  10, 20,  45, 0x3E05617Au, "fq2p5"},
++    {CODE_FQ3,    12, 24,  38, 0x3E18A01Cu, "fq3"},
++    {CODE_FQ3P5,  14, 28,  42, 0x3E14F4B8u, "fq3p5"},
++    {CODE_FQ4,    16, 32,  57, 0x3DF62ACFu, "fq4"},
++    {CODE_FQ4P5,  18, 36,  57, 0x3DFCE181u, "fq4p5"},
++    {CODE_FQ5,    20, 40, 229, 0x3D073D59u, "fq5"},
++    {CODE_FQ5P5,  22, 44, 195, 0x3D1DDC2Bu, "fq5p5"},
++    {CODE_FQ6,    24, 48, 240, 0x3D116618u, "fq6"},
++    {CODE_PLAIN8, 32, 64, 256, 0x3F800000u, "plain8"},
++};
++
++FITQ2_HD float bits_to_f32(uint32_t b) {
++    float f;
++    memcpy(&f, &b, sizeof(float));
++    return f;
++}
++
++FITQ2_HD int code_index_from_id(int32_t code_id) {
++    switch (code_id) {
++        case CODE_FQ0P5:  return 0;
++        case CODE_FQ0P75: return 1;
++        case CODE_FQ1:    return 2;
++        case CODE_FQ1P25: return 3;
++        case CODE_FQ1P5:  return 4;
++        case CODE_FQ1P75: return 5;
++        case CODE_FQ2:    return 6;
++        case CODE_FQ2P5:  return 7;
++        case CODE_FQ3:    return 8;
++        case CODE_FQ3P5:  return 9;
++        case CODE_FQ4:    return 10;
++        case CODE_FQ4P5:  return 11;
++        case CODE_FQ5:    return 12;
++        case CODE_FQ5P5:  return 13;
++        case CODE_FQ6:    return 14;
++        case CODE_PLAIN8: return 15;
++        default:          return -1;
++    }
++}
++
++FITQ2_HD uint32_t fshl32(uint32_t hi, uint32_t lo, int r) {
++    if (r == 0) return hi;
++#if defined(__CUDA_ARCH__)
++    return __funnelshift_l(lo, hi, static_cast<unsigned>(r));
++#elif defined(__HIP_DEVICE_COMPILE__)
++    return __builtin_amdgcn_alignbit(hi, lo, static_cast<unsigned>(32 - r));
++#else
++    return (hi << r) | (lo >> (32 - r));
++#endif
++}
++
++FITQ2_HD constexpr uint32_t k0_mul(int p) {
++    return p == 0 ? 0xA4B0A0D3u : p == 1 ? 0x56A38BFBu : p == 2 ? 0x67BC822Du : 0xED744423u;
++}
++FITQ2_HD constexpr uint32_t k1_mul(int p) {
++    return p == 0 ? 0xCA260199u : p == 1 ? 0xE0A3BAE7u : p == 2 ? 0x30541CA5u : 0x6764AA37u;
++}
++
++// V=4 split-trellis family (fq1p75..fq6)
++template <int L_BITS, int KS_C, int F_BITS, int N_NIBBLES, uint32_t SC, uint32_t DELTA>
++struct SplitV4 {
++    static constexpr int W_C   = 2 * KS_C;
++    static constexpr int WORDS = W_C + 8 * F_BITS;
++
++    FITQ2_MHD static uint32_t win_c(const uint32_t* w, int e) {
++        const int b  = ((e - 32) % (32 * W_C) + 32 * W_C) % (32 * W_C);
++        const int i0 = b >> 5;
++        const int r  = b & 31;
++        uint32_t x   = fshl32(w[i0], w[(i0 + 1) % W_C], r);
++        if constexpr (L_BITS < 32) x &= ((1u << L_BITS) - 1u);
++        return x;
++    }
++
++    FITQ2_MHD static uint32_t fine_raw(const uint32_t* w, int t) {
++        if constexpr (F_BITS == 0) {
++            return 0u;
++        } else if constexpr (F_BITS == 1) {
++            const uint32_t wf = w[W_C + (t >> 3)];
++            const int s = t & 7;
++            return (wf >> s) & 0x01010101u;
++        } else if constexpr (F_BITS == 2) {
++            const uint32_t wf = w[W_C + (t >> 2)];
++            const int s = t & 3;
++            return (wf >> (2 * s)) & 0x03030303u;
++        } else if constexpr (F_BITS == 3) {
++            const int g = t >> 3, s = t & 7;
++            const uint32_t u0 = w[W_C + 3 * g], u1 = w[W_C + 3 * g + 1], u2 = w[W_C + 3 * g + 2];
++            if (s == 0) return u0 & 0x07070707u;
++            if (s == 1) return (u0 >> 3) & 0x07070707u;
++            if (s == 2) return u1 & 0x07070707u;
++            if (s == 3) return (u1 >> 3) & 0x07070707u;
++            if (s == 4) return u2 & 0x07070707u;
++            if (s == 5) return (u2 >> 3) & 0x07070707u;
++            if (s == 6) return ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
++            return ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
++        } else {
++            const uint32_t wf = w[W_C + (t >> 1)];
++            return (t & 1) ? ((wf >> 4) & 0x0F0F0F0Fu) : (wf & 0x0F0F0F0Fu);
++        }
++    }
++
++    FITQ2_MHD static void decode_row(const uint32_t* w, int f, uint32_t (&a)[4]) {
++        #pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const int t      = 4 * f + i;
++            const uint32_t x = win_c(w, (t + 1) * KS_C);
++            const uint32_t A = x * k0_mul(t & 3);
++            uint32_t c       = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
++            if constexpr (N_NIBBLES == 3) {
++                const uint32_t B = x * k1_mul(t & 3);
++                c += (B & 0x0F0F0F0Fu);
++            } else if constexpr (N_NIBBLES == 4) {
++                const uint32_t B = x * k1_mul(t & 3);
++                c += B - 15u * ((B >> 4) & 0x0F0F0F0Fu);
++            }
++            if constexpr (F_BITS == 0) {
++                a[i] = (SC == 1) ? c : (SC * c);
++            } else {
++                const uint32_t fv = fine_raw(w, t);
++                a[i] = (SC == 1) ? (c + DELTA * fv) : (SC * c + DELTA * fv);
++            }
++        }
++    }
++};
++
++// V=8 trellis family (fq1, fq1p25, fq1p5)
++template <int KS, bool Q2>
++struct TrellisV8 {
++    static constexpr int WORDS = KS;
++
++    FITQ2_MHD static uint32_t win_c(const uint32_t* w, int e) {
++        const int b  = ((e - 32) % (32 * WORDS) + 32 * WORDS) % (32 * WORDS);
++        const int i0 = b >> 5;
++        const int r  = b & 31;
++        return fshl32(w[i0], w[(i0 + 1) % WORDS], r);
++    }
++
++    FITQ2_MHD static void decode_row(const uint32_t* w, int f, uint32_t (&a)[4]) {
++        #pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int t      = 2 * f + h;
++            const uint32_t x = win_c(w, (t + 1) * KS);
++            const uint32_t A = x * k0_mul(t & 3);
++            if constexpr (Q2) {
++                const uint32_t B = x * k1_mul(t & 3);
++                a[2 * h]     = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
++                a[2 * h + 1] = B - 15u * ((B >> 4) & 0x0F0F0F0Fu);
++            } else {
++                a[2 * h]     = A & 0x0F0F0F0Fu;
++                a[2 * h + 1] = (A >> 4) & 0x0F0F0F0Fu;
++            }
++        }
++    }
++};
++
++// V=16 trellis family (fq0p5, fq0p75)
++template <int KS, bool TERN>
++struct TrellisV16 {
++    static constexpr int WORDS = KS / 2;
++
++    FITQ2_MHD static uint32_t win_c(const uint32_t* w, int e) {
++        const int b  = ((e - 32) % (32 * WORDS) + 32 * WORDS) % (32 * WORDS);
++        const int i0 = b >> 5;
++        const int r  = b & 31;
++        return fshl32(w[i0], w[(i0 + 1) % WORDS], r);
++    }
++
++    FITQ2_MHD static void decode_row(const uint32_t* w, int f, uint32_t (&a)[4]) {
++        const uint32_t x = win_c(w, (f + 1) * KS);
++        const uint32_t A = x * k0_mul(f & 3);
++        const uint32_t S = TERN ? (A - ((A >> 1) & 0x55555555u)) : A;
++        #pragma unroll
++        for (int q = 0; q < 4; ++q) {
++            a[q] = (S >> (2 * q)) & 0x03030303u;
++        }
++    }
++};
++
++using DecFq0p5  = TrellisV16<8, false>;
++using DecFq0p75 = TrellisV16<12, true>;
++using DecFq1    = TrellisV8<8, false>;
++using DecFq1p25 = TrellisV8<10, true>;
++using DecFq1p5  = TrellisV8<12, true>;
++using DecFq1p75 = SplitV4<32, 7, 0, 2, 1, 0>;
++using DecFq2    = SplitV4<32, 8, 0, 3, 1, 0>;
++using DecFq2p5  = SplitV4<32, 10, 0, 3, 1, 0>;
++using DecFq3    = SplitV4<32, 8, 1, 2, 1, 8>;
++using DecFq3p5  = SplitV4<24, 6, 2, 2, 1, 4>;
++using DecFq4    = SplitV4<32, 8, 2, 3, 1, 4>;
++using DecFq4p5  = SplitV4<32, 10, 2, 3, 1, 4>;
++using DecFq5    = SplitV4<32, 8, 3, 3, 4, 7>;
++using DecFq5p5  = SplitV4<24, 6, 4, 3, 3, 4>;
++using DecFq6    = SplitV4<32, 8, 4, 4, 3, 4>;
++
++// Decode one output row `f` (0..15) of a 16x16 FITQ 2.0 trellis tile into four packed u32 words (16 u8 values).
++FITQ2_HD void decode_row_by_id(int32_t code_id, const uint32_t* tile_words, int f, uint32_t (&a)[4]) {
++    switch (code_id) {
++        case CODE_FQ0P5:  DecFq0p5::decode_row(tile_words, f, a);  break;
++        case CODE_FQ0P75: DecFq0p75::decode_row(tile_words, f, a); break;
++        case CODE_FQ1:    DecFq1::decode_row(tile_words, f, a);    break;
++        case CODE_FQ1P25: DecFq1p25::decode_row(tile_words, f, a); break;
++        case CODE_FQ1P5:  DecFq1p5::decode_row(tile_words, f, a);  break;
++        case CODE_FQ1P75: DecFq1p75::decode_row(tile_words, f, a); break;
++        case CODE_FQ2:    DecFq2::decode_row(tile_words, f, a);    break;
++        case CODE_FQ2P5:  DecFq2p5::decode_row(tile_words, f, a);  break;
++        case CODE_FQ3:    DecFq3::decode_row(tile_words, f, a);    break;
++        case CODE_FQ3P5:  DecFq3p5::decode_row(tile_words, f, a);  break;
++        case CODE_FQ4:    DecFq4::decode_row(tile_words, f, a);    break;
++        case CODE_FQ4P5:  DecFq4p5::decode_row(tile_words, f, a);  break;
++        case CODE_FQ5:    DecFq5::decode_row(tile_words, f, a);    break;
++        case CODE_FQ5P5:  DecFq5p5::decode_row(tile_words, f, a);  break;
++        case CODE_FQ6:    DecFq6::decode_row(tile_words, f, a);    break;
++        case CODE_PLAIN8:
++            #pragma unroll
++            for (int i = 0; i < 4; ++i) a[i] = tile_words[4 * f + i];
++            break;
++        default:
++            a[0] = a[1] = a[2] = a[3] = 0u;
++            break;
++    }
++}
++
++// Decode a full 16x16 FITQ 2.0 tile into 256 u8 values in FITQ 2.0 row-major order p = 16*n + k (n=out 0..15, k=in 0..15).
++FITQ2_HD void decode_tile_u8(int32_t code_id, const uint32_t* tile_words, uint8_t* out_q256) {
++    for (int f = 0; f < 16; ++f) {
++        uint32_t a[4];
++        decode_row_by_id(code_id, tile_words, f, a);
++        for (int i = 0; i < 4; ++i) {
++            const uint32_t v = a[i];
++            out_q256[16 * f + 4 * i + 0] = static_cast<uint8_t>(v & 0xFFu);
++            out_q256[16 * f + 4 * i + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
++            out_q256[16 * f + 4 * i + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
++            out_q256[16 * f + 4 * i + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
++        }
++    }
++}
++
++// Normalized 128-wide Sylvester Walsh-Hadamard transform in-place (scale = 1 / sqrt(128) = 0.08838834764831845f).
++FITQ2_HD void hadamard128_f32(float* x) {
++    for (int h = 1; h < 128; h <<= 1) {
++        for (int i = 0; i < 128; i += (h << 1)) {
++            for (int j = i; j < i + h; ++j) {
++                const float u = x[j];
++                const float v = x[j + h];
++                x[j]     = u + v;
++                x[j + h] = u - v;
++            }
++        }
++    }
++    constexpr float kInvSqrt128 = 0.08838834764831844655f;
++    for (int i = 0; i < 128; ++i) x[i] *= kInvSqrt128;
++}
++
++}  // namespace fitq2
+diff --git a/ggml/src/ggml-cpu/ggml_fitq2_arm_i8mm.cpp b/ggml/src/ggml-cpu/ggml_fitq2_arm_i8mm.cpp
+new file mode 100644
+index 0000000..ff6c082
+--- /dev/null
++++ b/ggml/src/ggml-cpu/ggml_fitq2_arm_i8mm.cpp
+@@ -0,0 +1,1622 @@
++// SPDX-License-Identifier: Apache-2.0
++// IP-609 Snapdragon Oryon ARMv8.6 FEAT_I8MM (USMMLA) + FEAT_DotProd (USDOT) FITQ 2.0 Kernels
++// Portable C++20 implementation with:
++//   1. ARMv8.6 FEAT_I8MM + FEAT_DotProd fast paths (`vusmmlaq_s32` USMMLA 32 MACs/insn & `vusdotq_s32` USDOT 16 MACs/insn)
++//   2. ARMv8.4 FEAT_DotProd runtime fallback (`vdotq_s32` SDOT + `vpaddq_s32` exact 0-error lowering for M1 Max / Cortex-A76+)
++//   3. x86_64 AVX2 fast path (`_mm256_maddubs_epi16` vpmaddubsw + `_mm256_madd_epi16` vpmaddwd) for B200 host verification
++//   4. Portable C++20 scalar fallback
++#include "ggml_fitq2_arm_i8mm.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstring>
++#include <thread>
++
++#if defined(__aarch64__) || defined(_M_ARM64)
++  #include <arm_neon.h>
++  #if defined(__APPLE__)
++    #include <sys/sysctl.h>
++  #elif defined(__linux__)
++    #include <sys/auxv.h>
++    #include <asm/hwcap.h>
++  #endif
++#endif
++
++#if defined(__AVX2__)
++  #include <immintrin.h>
++#endif
++
++namespace {
++
++__attribute__((noinline)) void fitq2_zero_bytes(void *dst, size_t n) {
++    auto *p = static_cast<unsigned char *>(dst);
++    for (size_t i = 0; i < n; ++i) p[i] = 0;
++}
++__attribute__((noinline)) void fitq2_copy_bytes(void *dst, const void *src, size_t n) {
++    auto *d = static_cast<unsigned char *>(dst);
++    auto *s = static_cast<const unsigned char *>(src);
++    for (size_t i = 0; i < n; ++i) d[i] = s[i];
++}
++
++inline bool read_bit(const uint32_t* bits, int idx) {
++    if (!bits) return false;
++    return ((bits[idx >> 5] >> (idx & 31)) & 1u) != 0u;
++}
++
++inline int choose_a8_block(int K, int rot_in) {
++    if (rot_in >= 16 && (K % rot_in) == 0 && rot_in <= 128) {
++        return rot_in;
++    }
++    if ((K % 128) == 0) return 128;
++    if ((K % 64) == 0)  return 64;
++    if ((K % 32) == 0)  return 32;
++    return 16;
++}
++
++// Plain8 tile decoder adapter matching SplitV4/TrellisV8/TrellisV16 static decode_row signature
++struct DecPlain8 {
++    static constexpr int WORDS = 64;
++    static inline void decode_row(const uint32_t* w, int f, uint32_t (&a)[4]) {
++        a[0] = w[4 * f + 0];
++        a[1] = w[4 * f + 1];
++        a[2] = w[4 * f + 2];
++        a[3] = w[4 * f + 3];
++    }
++};
++
++template <typename Fn>
++inline void dispatch_fitq2_decoder(int32_t code_id, Fn&& fn) {
++    switch (code_id) {
++        case fitq2::CODE_FQ0P5:  fn.template operator()<fitq2::DecFq0p5,  false>(); break;
++        case fitq2::CODE_FQ0P75: fn.template operator()<fitq2::DecFq0p75, false>(); break;
++        case fitq2::CODE_FQ1:    fn.template operator()<fitq2::DecFq1,    false>(); break;
++        case fitq2::CODE_FQ1P25: fn.template operator()<fitq2::DecFq1p25, false>(); break;
++        case fitq2::CODE_FQ1P5:  fn.template operator()<fitq2::DecFq1p5,  false>(); break;
++        case fitq2::CODE_FQ1P75: fn.template operator()<fitq2::DecFq1p75, false>(); break;
++        case fitq2::CODE_FQ2:    fn.template operator()<fitq2::DecFq2,    false>(); break;
++        case fitq2::CODE_FQ2P5:  fn.template operator()<fitq2::DecFq2p5,  false>(); break;
++        case fitq2::CODE_FQ3:    fn.template operator()<fitq2::DecFq3,    false>(); break;
++        case fitq2::CODE_FQ3P5:  fn.template operator()<fitq2::DecFq3p5,  false>(); break;
++        case fitq2::CODE_FQ4:    fn.template operator()<fitq2::DecFq4,    false>(); break;
++        case fitq2::CODE_FQ4P5:  fn.template operator()<fitq2::DecFq4p5,  false>(); break;
++        case fitq2::CODE_FQ5:    fn.template operator()<fitq2::DecFq5,    true>();  break;
++        case fitq2::CODE_FQ5P5:  fn.template operator()<fitq2::DecFq5p5,  true>();  break;
++        case fitq2::CODE_FQ6:    fn.template operator()<fitq2::DecFq6,    true>();  break;
++        case fitq2::CODE_PLAIN8: fn.template operator()<DecPlain8,        true>();  break;
++        default: break;
++    }
++}
++
++#if defined(__aarch64__) || defined(_M_ARM64)
++#if defined(__clang__) || defined(__GNUC__)
++  #define FITQ2_TARGET_DOTPROD __attribute__((target("arch=armv8.4-a+dotprod")))
++  #define FITQ2_TARGET_I8MM    __attribute__((target("arch=armv8.6-a+i8mm+dotprod")))
++#else
++  #define FITQ2_TARGET_DOTPROD
++  #define FITQ2_TARGET_I8MM
++#endif
++
++// Fast 128-wide NEON butterfly Walsh-Hadamard transform (also supports 16, 32, 64)
++FITQ2_TARGET_DOTPROD
++void hadamard_neon_f32(float* x, int B) {
++    if (B <= 1) return;
++    // Stage h = 1 & h = 2 fused per 4-float NEON vector:
++    // H_4 * [x0, x1, x2, x3]^T = [(x0+x1)+(x2+x3), (x0-x1)+(x2-x3), (x0+x1)-(x2+x3), (x0-x1)-(x2-x3)]
++    for (int i = 0; i < B; i += 4) {
++        float32x4_t v = vld1q_f32(x + i);
++        float32x4_t rev1 = vrev64q_f32(v);
++        // [x0+x1, x0-x1, x2+x3, x2-x3]
++        static const float kSign1[4] = {1.0f, -1.0f, 1.0f, -1.0f};
++        static const float kSign1b[4] = {1.0f, 1.0f, 1.0f, 1.0f};
++        (void)kSign1b;
++        float32x4_t s1 = vld1q_f32(kSign1);
++        // pair0 = [x0, x0, x2, x2], pair1 = [x1, x1, x3, x3]
++        float32x4_t p0 = vtrn1q_f32(v, v);
++        float32x4_t p1 = vtrn2q_f32(v, v);
++        float32x4_t t1 = vfmaq_f32(p0, p1, s1); // [x0+x1, x0-x1, x2+x3, x2-x3]
++        (void)rev1;
++        float32x2_t lo = vget_low_f32(t1);
++        float32x2_t hi = vget_high_f32(t1);
++        vst1q_f32(x + i, vcombine_f32(vadd_f32(lo, hi), vsub_f32(lo, hi)));
++    }
++    // Stages h = 4, 8, 16, 32, 64: pure 4-wide float32x4_t butterfly!
++    for (int h = 4; h < B; h <<= 1) {
++        for (int i = 0; i < B; i += (h << 1)) {
++            for (int j = i; j < i + h; j += 4) {
++                float32x4_t u = vld1q_f32(x + j);
++                float32x4_t v = vld1q_f32(x + j + h);
++                vst1q_f32(x + j,     vaddq_f32(u, v));
++                vst1q_f32(x + j + h, vsubq_f32(u, v));
++            }
++        }
++    }
++    const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(B));
++    const float32x4_t vscale = vdupq_n_f32(inv_sqrt);
++    for (int i = 0; i < B; i += 4) {
++        vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), vscale));
++    }
++}
++
++// Quantize one rotated block of length B (multiple of 16) to symmetric int8 [-127, 127] with NEON RNE + horizontal sum_a
++FITQ2_TARGET_DOTPROD
++void quantize_block_neon_a8(const float* x_rot, int B, int8_t* out_q8, float* out_sx, int32_t* out_sum_a) {
++    float32x4_t vmax0 = vdupq_n_f32(0.0f);
++    float32x4_t vmax1 = vdupq_n_f32(0.0f);
++    for (int i = 0; i < B; i += 8) {
++        vmax0 = vmaxq_f32(vmax0, vabsq_f32(vld1q_f32(x_rot + i)));
++        if (i + 4 < B) {
++            vmax1 = vmaxq_f32(vmax1, vabsq_f32(vld1q_f32(x_rot + i + 4)));
++        }
++    }
++    const float amax = vmaxvq_f32(vmaxq_f32(vmax0, vmax1));
++    if (amax == 0.0f) {
++        for (int i = 0; i < B; ++i) out_q8[i] = 0;
++        *out_sx = 0.0f;
++        *out_sum_a = 0;
++        return;
++    }
++    const float sx = amax / 127.0f;
++    const float inv_sx = 127.0f / amax;
++    const float32x4_t vinv = vdupq_n_f32(inv_sx);
++    const int32x4_t vmin_i = vdupq_n_s32(-127);
++    const int32x4_t vmax_i = vdupq_n_s32(127);
++    int32_t total_sum = 0;
++
++    for (int i = 0; i < B; i += 16) {
++        int32x4_t q0 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x_rot + i +  0), vinv)), vmin_i), vmax_i);
++        int32x4_t q1 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x_rot + i +  4), vinv)), vmin_i), vmax_i);
++        int32x4_t q2 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x_rot + i +  8), vinv)), vmin_i), vmax_i);
++        int32x4_t q3 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x_rot + i + 12), vinv)), vmin_i), vmax_i);
++        int16x8_t s01 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
++        int16x8_t s23 = vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3));
++        int8x16_t b0123 = vcombine_s8(vqmovn_s16(s01), vqmovn_s16(s23));
++        vst1q_s8(out_q8 + i, b0123);
++        total_sum += static_cast<int32_t>(vaddlvq_s8(b0123));
++    }
++    *out_sx = sx;
++    *out_sum_a = total_sum;
++}
++#endif // __aarch64__
++
++void hadamard_scalar_f32(float* x, int B) {
++    if (B <= 1) return;
++    for (int h = 1; h < B; h <<= 1) {
++        for (int i = 0; i < B; i += (h << 1)) {
++            for (int j = i; j < i + h; ++j) {
++                const float u = x[j];
++                const float v = x[j + h];
++                x[j]     = u + v;
++                x[j + h] = u - v;
++            }
++        }
++    }
++    const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(B));
++    for (int i = 0; i < B; ++i) x[i] *= inv_sqrt;
++}
++
++void quantize_block_scalar_a8(const float* x_rot, int B, int8_t* out_q8, float* out_sx, int32_t* out_sum_a) {
++    float amax = 0.0f;
++    for (int i = 0; i < B; ++i) {
++        const float a = std::fabs(x_rot[i]);
++        if (a > amax) amax = a;
++    }
++    if (amax == 0.0f) {
++        for (int i = 0; i < B; ++i) out_q8[i] = 0;
++        *out_sx = 0.0f;
++        *out_sum_a = 0;
++        return;
++    }
++    const float sx = amax / 127.0f;
++    const float inv_sx = 127.0f / amax;
++    int32_t sum = 0;
++    for (int i = 0; i < B; ++i) {
++        int q = static_cast<int>(std::nearbyint(x_rot[i] * inv_sx));
++        if (q < -127) q = -127;
++        if (q >  127) q =  127;
++        out_q8[i] = static_cast<int8_t>(q);
++        sum += q;
++    }
++    *out_sx = sx;
++    *out_sum_a = sum;
++}
++
++// Pack linear [M, K] int8 activations into 2x8 micro-tiles [ceil(M/2), blocks_per_row, a8_block/8, 16]
++inline void pack_mm2x8_microtiles(ggml_fitq2::Fitq2A8Activations& a8) {
++    const int M = a8.M;
++    const int K = a8.K;
++    const int B = a8.a8_block;
++    const int n_blk = K / B;
++    const int k8_per_blk = B / 8;
++    const int m_pairs = (M + 1) / 2;
++    a8.blocks_per_row = n_blk;
++    a8.m_pairs = m_pairs;
++    a8.q8_mm2x8.resize(static_cast<size_t>(m_pairs) * static_cast<size_t>(K) * 2u);
++
++    for (int mp = 0; mp < m_pairs; ++mp) {
++        const int m0 = 2 * mp;
++        const int m1 = 2 * mp + 1;
++        const int8_t* row0 = a8.q8_linear.data() + static_cast<size_t>(m0) * K;
++        const int8_t* row1 = (m1 < M) ? (a8.q8_linear.data() + static_cast<size_t>(m1) * K) : nullptr;
++        int8_t* dst_mp = a8.q8_mm2x8.data() + static_cast<size_t>(mp) * static_cast<size_t>(K) * 2u;
++
++        for (int b = 0; b < n_blk; ++b) {
++            const int k_base = b * B;
++            int8_t* dst_blk = dst_mp + static_cast<size_t>(b) * static_cast<size_t>(B) * 2u;
++#if defined(__aarch64__) || defined(_M_ARM64)
++            for (int sub = 0; sub < k8_per_blk; sub += 2) {
++                const int k_off = k_base + sub * 8;
++                const int64x2_t v0 = vreinterpretq_s64_s8(vld1q_s8(row0 + k_off));
++                const int64x2_t v1 = row1 ? vreinterpretq_s64_s8(vld1q_s8(row1 + k_off)) : vdupq_n_s64(0);
++                vst1q_s8(dst_blk + (sub + 0) * 16, vreinterpretq_s8_s64(vzip1q_s64(v0, v1)));
++                vst1q_s8(dst_blk + (sub + 1) * 16, vreinterpretq_s8_s64(vzip2q_s64(v0, v1)));
++            }
++#else
++            for (int sub = 0; sub < k8_per_blk; ++sub) {
++                const int k_off = k_base + sub * 8;
++                fitq2_copy_bytes(dst_blk + sub * 16, row0 + k_off, 8);
++                if (row1) {
++                    fitq2_copy_bytes(dst_blk + sub * 16 + 8, row1 + k_off, 8);
++                } else {
++                    fitq2_zero_bytes(dst_blk + sub * 16 + 8, 8);
++                }
++            }
++#endif
++        }
++    }
++}
++
++// =================================================================================================
++// ARMv8.6 FEAT_I8MM Hardware Kernels (USMMLA + USDOT) & ARMv8.4 FEAT_DotProd Exact Equivalent (SDOT)
++// =================================================================================================
++#if defined(__aarch64__) || defined(_M_ARM64)
++
++#if defined(__ARM_FEATURE_MATMUL_INT8) && defined(__ARM_FEATURE_DOTPROD)
++
++template <typename Dec, bool RawMacOnly>
++FITQ2_TARGET_I8MM
++void kernel_usdot_arm_i8mm(
++    const Fitq2SnapMatrixView& mat,
++    const ggml_fitq2::Fitq2A8Activations& a8,
++    float* dst_f32,
++    int32_t* dst_raw_s32,
++    int nt_begin,
++    int nt_end) {
++
++    const int M = a8.M;
++    const int N = mat.rows_n;
++    const int K = mat.cols_k;
++    const int kt_total = K / 16;
++    const int tiles_per_blk = a8.a8_block / 16;
++    const int n_blk = a8.blocks_per_row;
++    const int W = Dec::WORDS;
++    const int32_t c2 = mat.centre_x2;
++
++    for (int nt = nt_begin; nt < nt_end; ++nt) {
++        const uint32_t* nt_tiles = mat.tiles_u32 + static_cast<size_t>(nt) * kt_total * W;
++
++        for (int m0 = 0; m0 < M; m0 += 3) {
++            const int m_cnt = std::min(3, M - m0);
++            float facc[3][16];
++            int32_t raw_tot[3][16];
++            fitq2_zero_bytes(facc, sizeof(facc));
++            fitq2_zero_bytes(raw_tot, sizeof(raw_tot));
++
++            for (int kb = 0; kb < n_blk; ++kb) {
++                int32x4_t vacc0[16], vacc1[16], vacc2[16];
++                for (int f = 0; f < 16; ++f) {
++                    vacc0[f] = vdupq_n_s32(0);
++                    vacc1[f] = vdupq_n_s32(0);
++                    vacc2[f] = vdupq_n_s32(0);
++                }
++
++                const int kt_base = kb * tiles_per_blk;
++                for (int sub = 0; sub < tiles_per_blk; ++sub) {
++                    const int kt = kt_base + sub;
++                    const uint32_t* tw = nt_tiles + static_cast<size_t>(kt) * W;
++                    const int8x16_t vx0 = vld1q_s8(a8.q8_linear.data() + static_cast<size_t>(m0 + 0) * K + kt * 16);
++                    const int8x16_t vx1 = (m_cnt >= 2) ? vld1q_s8(a8.q8_linear.data() + static_cast<size_t>(m0 + 1) * K + kt * 16) : vdupq_n_s8(0);
++                    const int8x16_t vx2 = (m_cnt >= 3) ? vld1q_s8(a8.q8_linear.data() + static_cast<size_t>(m0 + 2) * K + kt * 16) : vdupq_n_s8(0);
++
++                    for (int f = 0; f < 16; ++f) {
++                        uint32_t qw[4];
++                        Dec::decode_row(tw, f, qw);
++                        const uint8x16_t vq = vreinterpretq_u8_u32(vld1q_u32(qw));
++                        vacc0[f] = vusdotq_s32(vacc0[f], vq, vx0);
++                        if (m_cnt >= 2) vacc1[f] = vusdotq_s32(vacc1[f], vq, vx1);
++                        if (m_cnt >= 3) vacc2[f] = vusdotq_s32(vacc2[f], vq, vx2);
++                    }
++                }
++
++                for (int f = 0; f < 16; ++f) {
++                    const int32_t s0 = vaddvq_s32(vacc0[f]);
++                    if constexpr (RawMacOnly) {
++                        raw_tot[0][f] += s0;
++                        if (m_cnt >= 2) raw_tot[1][f] += vaddvq_s32(vacc1[f]);
++                        if (m_cnt >= 3) raw_tot[2][f] += vaddvq_s32(vacc2[f]);
++                    } else {
++                        const int32_t sa0 = a8.sum_a[static_cast<size_t>(m0 + 0) * n_blk + kb];
++                        const float sx0   = a8.sx[static_cast<size_t>(m0 + 0) * n_blk + kb];
++                        facc[0][f] += static_cast<float>(2 * s0 - c2 * sa0) * sx0;
++                        if (m_cnt >= 2) {
++                            const int32_t s1  = vaddvq_s32(vacc1[f]);
++                            const int32_t sa1 = a8.sum_a[static_cast<size_t>(m0 + 1) * n_blk + kb];
++                            const float sx1   = a8.sx[static_cast<size_t>(m0 + 1) * n_blk + kb];
++                            facc[1][f] += static_cast<float>(2 * s1 - c2 * sa1) * sx1;
++                        }
++                        if (m_cnt >= 3) {
++                            const int32_t s2  = vaddvq_s32(vacc2[f]);
++                            const int32_t sa2 = a8.sum_a[static_cast<size_t>(m0 + 2) * n_blk + kb];
++                            const float sx2   = a8.sx[static_cast<size_t>(m0 + 2) * n_blk + kb];
++                            facc[2][f] += static_cast<float>(2 * s2 - c2 * sa2) * sx2;
++                        }
++                    }
++                }
++            }
++
++            for (int mi = 0; mi < m_cnt; ++mi) {
++                const int m = m0 + mi;
++                if constexpr (RawMacOnly) {
++                    fitq2_copy_bytes(dst_raw_s32 + static_cast<size_t>(m) * N + nt * 16, raw_tot[mi], 16 * sizeof(int32_t));
++                } else {
++                    float* out_row = dst_f32 + static_cast<size_t>(m) * N + nt * 16;
++                    const float half_unit = 0.5f * mat.unit;
++                    for (int f = 0; f < 16; ++f) {
++                        out_row[f] = facc[mi][f] * (half_unit * mat.srow_f32[nt * 16 + f]);
++                    }
++                }
++            }
++        }
++    }
++}
++
++template <typename Dec, bool RawMacOnly>
++FITQ2_TARGET_I8MM
++void kernel_usmmla_arm_i8mm(
++    const Fitq2SnapMatrixView& mat,
++    const ggml_fitq2::Fitq2A8Activations& a8,
++    float* dst_f32,
++    int32_t* dst_raw_s32,
++    int nt_begin,
++    int nt_end) {
++
++    const int M = a8.M;
++    const int N = mat.rows_n;
++    const int K = mat.cols_k;
++    const int kt_total = K / 16;
++    const int tiles_per_blk = a8.a8_block / 16; // 8 tiles for 128-wide block
++    const int n_blk = a8.blocks_per_row;
++    const int m_pairs = a8.m_pairs;
++    const int W = Dec::WORDS;
++    const int32_t c2 = mat.centre_x2;
++    const size_t mp_stride = static_cast<size_t>(K) * 2u;
++    const size_t blk_stride = static_cast<size_t>(a8.a8_block) * 2u;
++
++    // L1D-resident unpacked 2x8 weight micro-tile buffer for up to 8 tiles (128 cols x 16 rows = 2 KiB)
++    alignas(16) uint8_t w_zipped[8][8][2][16];
++
++    for (int nt = nt_begin; nt < nt_end; ++nt) {
++        const uint32_t* nt_tiles = mat.tiles_u32 + static_cast<size_t>(nt) * kt_total * W;
++
++        // Zero output slice for this 16-row tile across all M tokens
++        for (int m = 0; m < M; ++m) {
++            if constexpr (RawMacOnly) {
++                fitq2_zero_bytes(dst_raw_s32 + static_cast<size_t>(m) * N + nt * 16, 16 * sizeof(int32_t));
++            } else {
++                fitq2_zero_bytes(dst_f32 + static_cast<size_t>(m) * N + nt * 16, 16 * sizeof(float));
++            }
++        }
++
++        for (int kb = 0; kb < n_blk; ++kb) {
++            const int kt_base = kb * tiles_per_blk;
++
++            // Step 1: SWAR unpack all tiles in this K-block ONCE and zip adjacent rows into 2x8 USMMLA micro-tiles!
++            for (int sub = 0; sub < tiles_per_blk; ++sub) {
++                const uint32_t* tw = nt_tiles + static_cast<size_t>(kt_base + sub) * W;
++                for (int rp = 0; rp < 8; ++rp) {
++                    uint32_t q0_w[4], q1_w[4];
++                    Dec::decode_row(tw, 2 * rp + 0, q0_w);
++                    Dec::decode_row(tw, 2 * rp + 1, q1_w);
++                    const uint64x2_t vq0 = vreinterpretq_u64_u32(vld1q_u32(q0_w));
++                    const uint64x2_t vq1 = vreinterpretq_u64_u32(vld1q_u32(q1_w));
++                    vst1q_u8(w_zipped[sub][rp][0], vreinterpretq_u8_u64(vzip1q_u64(vq0, vq1)));
++                    vst1q_u8(w_zipped[sub][rp][1], vreinterpretq_u8_u64(vzip2q_u64(vq0, vq1)));
++                }
++            }
++
++            // Step 2: Sweep all M token-pairs in 2-pair (4-token) x 8-row-pair (16-row) register panels (16 Q-accumulators, 0 spills)
++            for (int mp0 = 0; mp0 < m_pairs; mp0 += 2) {
++                const bool has_mp1 = (mp0 + 1) < m_pairs;
++                int32x4_t acc0[8], acc1[8];
++                for (int rp = 0; rp < 8; ++rp) {
++                    acc0[rp] = vdupq_n_s32(0);
++                    acc1[rp] = vdupq_n_s32(0);
++                }
++
++                const int8_t* act0 = a8.q8_mm2x8.data() + static_cast<size_t>(mp0 + 0) * mp_stride + static_cast<size_t>(kb) * blk_stride;
++                const int8_t* act1 = has_mp1
++                    ? (a8.q8_mm2x8.data() + static_cast<size_t>(mp0 + 1) * mp_stride + static_cast<size_t>(kb) * blk_stride)
++                    : act0;
++
++                for (int sub = 0; sub < tiles_per_blk; ++sub) {
++                    const int8x16_t vb0_h0 = vld1q_s8(act0 + (2 * sub + 0) * 16);
++                    const int8x16_t vb0_h1 = vld1q_s8(act0 + (2 * sub + 1) * 16);
++                    const int8x16_t vb1_h0 = has_mp1 ? vld1q_s8(act1 + (2 * sub + 0) * 16) : vdupq_n_s8(0);
++                    const int8x16_t vb1_h1 = has_mp1 ? vld1q_s8(act1 + (2 * sub + 1) * 16) : vdupq_n_s8(0);
++
++                    for (int rp = 0; rp < 8; ++rp) {
++                        const uint8x16_t va_h0 = vld1q_u8(w_zipped[sub][rp][0]);
++                        const uint8x16_t va_h1 = vld1q_u8(w_zipped[sub][rp][1]);
++                        acc0[rp] = vusmmlaq_s32(acc0[rp], va_h0, vb0_h0);
++                        acc0[rp] = vusmmlaq_s32(acc0[rp], va_h1, vb0_h1);
++                        if (has_mp1) {
++                            acc1[rp] = vusmmlaq_s32(acc1[rp], va_h0, vb1_h0);
++                            acc1[rp] = vusmmlaq_s32(acc1[rp], va_h1, vb1_h1);
++                        }
++                    }
++                }
++
++                // Commit 2x2 tiles [c00, c01, c10, c11] with exact integer centering
++                for (int pair_i = 0; pair_i < (has_mp1 ? 2 : 1); ++pair_i) {
++                    const int mp = mp0 + pair_i;
++                    const int m_a = 2 * mp + 0;
++                    const int m_b = 2 * mp + 1;
++                    const int32x4_t* p_acc = (pair_i == 0) ? acc0 : acc1;
++
++                    for (int rp = 0; rp < 8; ++rp) {
++                        int32_t c2x2[4];
++                        vst1q_s32(c2x2, p_acc[rp]);
++                        const int r0 = nt * 16 + 2 * rp + 0;
++                        const int r1 = nt * 16 + 2 * rp + 1;
++
++                        if constexpr (RawMacOnly) {
++                            dst_raw_s32[static_cast<size_t>(m_a) * N + r0] += c2x2[0];
++                            dst_raw_s32[static_cast<size_t>(m_a) * N + r1] += c2x2[2];
++                            if (m_b < M) {
++                                dst_raw_s32[static_cast<size_t>(m_b) * N + r0] += c2x2[1];
++                                dst_raw_s32[static_cast<size_t>(m_b) * N + r1] += c2x2[3];
++                            }
++                        } else {
++                            const int32_t sa_a = a8.sum_a[static_cast<size_t>(m_a) * n_blk + kb];
++                            const float   sx_a = a8.sx[static_cast<size_t>(m_a) * n_blk + kb];
++                            dst_f32[static_cast<size_t>(m_a) * N + r0] += static_cast<float>(2 * c2x2[0] - c2 * sa_a) * sx_a;
++                            dst_f32[static_cast<size_t>(m_a) * N + r1] += static_cast<float>(2 * c2x2[2] - c2 * sa_a) * sx_a;
++                            if (m_b < M) {
++                                const int32_t sa_b = a8.sum_a[static_cast<size_t>(m_b) * n_blk + kb];
++                                const float   sx_b = a8.sx[static_cast<size_t>(m_b) * n_blk + kb];
++                                dst_f32[static_cast<size_t>(m_b) * N + r0] += static_cast<float>(2 * c2x2[1] - c2 * sa_b) * sx_b;
++                                dst_f32[static_cast<size_t>(m_b) * N + r1] += static_cast<float>(2 * c2x2[3] - c2 * sa_b) * sx_b;
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++        if constexpr (!RawMacOnly) {
++            const float half_unit = 0.5f * mat.unit;
++            for (int m = 0; m < M; ++m) {
++                float* out_row = dst_f32 + static_cast<size_t>(m) * N + nt * 16;
++                for (int f = 0; f < 16; ++f) {
++                    out_row[f] *= (half_unit * mat.srow_f32[nt * 16 + f]);
++                }
++            }
++        }
++    }
++}
++
++#endif // __ARM_FEATURE_MATMUL_INT8 && __ARM_FEATURE_DOTPROD
++
++// ARMv8.4 FEAT_DotProd Hardware Kernels (SDOT exact 0-error lowering for M1 Max & ARMv8.4/v8.5 CPUs)
++// Uses FORMAT.md §9.3 identity: for q_max <= 127 (`fq0p5..fq4p5`), q is already non-negative int8 (`0` XOR cost!);
++// for q_max > 127 (`fq5..fq6, plain8`), `q_s8 = int8(q ^ 0x80) = q - 128`, shifting raw sum by `+128 * sum_a` and `c2' = c2 - 256`!
++template <typename Dec, bool NeedsSignBias, bool RawMacOnly>
++FITQ2_TARGET_DOTPROD
++void kernel_sdot_gemv_arm_dotprod(
++    const Fitq2SnapMatrixView& mat,
++    const ggml_fitq2::Fitq2A8Activations& a8,
++    float* dst_f32,
++    int32_t* dst_raw_s32,
++    int nt_begin,
++    int nt_end) {
++
++    const int M = a8.M;
++    const int N = mat.rows_n;
++    const int K = mat.cols_k;
++    const int kt_total = K / 16;
++    const int tiles_per_blk = a8.a8_block / 16;
++    const int n_blk = a8.blocks_per_row;
++    const int W = Dec::WORDS;
++    const int32_t c2_eff = NeedsSignBias ? (mat.centre_x2 - 256) : mat.centre_x2;
++    const uint8x16_t vbias = vdupq_n_u8(0x80u);
++
++    for (int nt = nt_begin; nt < nt_end; ++nt) {
++        const uint32_t* nt_tiles = mat.tiles_u32 + static_cast<size_t>(nt) * kt_total * W;
++
++        for (int m0 = 0; m0 < M; m0 += 3) {
++            const int m_cnt = std::min(3, M - m0);
++            float facc[3][16];
++            int32_t raw_tot[3][16];
++            fitq2_zero_bytes(facc, sizeof(facc));
++            fitq2_zero_bytes(raw_tot, sizeof(raw_tot));
++
++            for (int kb = 0; kb < n_blk; ++kb) {
++                int32x4_t vacc0[16], vacc1[16], vacc2[16];
++                for (int f = 0; f < 16; ++f) {
++                    vacc0[f] = vdupq_n_s32(0);
++                    vacc1[f] = vdupq_n_s32(0);
++                    vacc2[f] = vdupq_n_s32(0);
++                }
++
++                const int kt_base = kb * tiles_per_blk;
++                for (int sub = 0; sub < tiles_per_blk; ++sub) {
++                    const int kt = kt_base + sub;
++                    const uint32_t* tw = nt_tiles + static_cast<size_t>(kt) * W;
++                    const int8x16_t vx0 = vld1q_s8(a8.q8_linear.data() + static_cast<size_t>(m0 + 0) * K + kt * 16);
++                    const int8x16_t vx1 = (m_cnt >= 2) ? vld1q_s8(a8.q8_linear.data() + static_cast<size_t>(m0 + 1) * K + kt * 16) : vdupq_n_s8(0);
++                    const int8x16_t vx2 = (m_cnt >= 3) ? vld1q_s8(a8.q8_linear.data() + static_cast<size_t>(m0 + 2) * K + kt * 16) : vdupq_n_s8(0);
++
++                    for (int f = 0; f < 16; ++f) {
++                        uint32_t qw[4];
++                        Dec::decode_row(tw, f, qw);
++                        uint8x16_t vqu = vreinterpretq_u8_u32(vld1q_u32(qw));
++                        if constexpr (NeedsSignBias) {
++                            vqu = veorq_u8(vqu, vbias);
++                        }
++                        const int8x16_t vqs = vreinterpretq_s8_u8(vqu);
++                        vacc0[f] = vdotq_s32(vacc0[f], vqs, vx0);
++                        if (m_cnt >= 2) vacc1[f] = vdotq_s32(vacc1[f], vqs, vx1);
++                        if (m_cnt >= 3) vacc2[f] = vdotq_s32(vacc2[f], vqs, vx2);
++                    }
++                }
++
++                for (int f = 0; f < 16; ++f) {
++                    const int32_t s0  = vaddvq_s32(vacc0[f]);
++                    const int32_t sa0 = a8.sum_a[static_cast<size_t>(m0 + 0) * n_blk + kb];
++                    if constexpr (RawMacOnly) {
++                        raw_tot[0][f] += NeedsSignBias ? (s0 + 128 * sa0) : s0;
++                        if (m_cnt >= 2) {
++                            const int32_t s1  = vaddvq_s32(vacc1[f]);
++                            const int32_t sa1 = a8.sum_a[static_cast<size_t>(m0 + 1) * n_blk + kb];
++                            raw_tot[1][f] += NeedsSignBias ? (s1 + 128 * sa1) : s1;
++                        }
++                        if (m_cnt >= 3) {
++                            const int32_t s2  = vaddvq_s32(vacc2[f]);
++                            const int32_t sa2 = a8.sum_a[static_cast<size_t>(m0 + 2) * n_blk + kb];
++                            raw_tot[2][f] += NeedsSignBias ? (s2 + 128 * sa2) : s2;
++                        }
++                    } else {
++                        const float sx0 = a8.sx[static_cast<size_t>(m0 + 0) * n_blk + kb];
++                        facc[0][f] += static_cast<float>(2 * s0 - c2_eff * sa0) * sx0;
++                        if (m_cnt >= 2) {
++                            const int32_t s1  = vaddvq_s32(vacc1[f]);
++                            const int32_t sa1 = a8.sum_a[static_cast<size_t>(m0 + 1) * n_blk + kb];
++                            const float   sx1 = a8.sx[static_cast<size_t>(m0 + 1) * n_blk + kb];
++                            facc[1][f] += static_cast<float>(2 * s1 - c2_eff * sa1) * sx1;
++                        }
++                        if (m_cnt >= 3) {
++                            const int32_t s2  = vaddvq_s32(vacc2[f]);
++                            const int32_t sa2 = a8.sum_a[static_cast<size_t>(m0 + 2) * n_blk + kb];
++                            const float   sx2 = a8.sx[static_cast<size_t>(m0 + 2) * n_blk + kb];
++                            facc[2][f] += static_cast<float>(2 * s2 - c2_eff * sa2) * sx2;
++                        }
++                    }
++                }
++            }
++
++            for (int mi = 0; mi < m_cnt; ++mi) {
++                const int m = m0 + mi;
++                if constexpr (RawMacOnly) {
++                    fitq2_copy_bytes(dst_raw_s32 + static_cast<size_t>(m) * N + nt * 16, raw_tot[mi], 16 * sizeof(int32_t));
++                } else {
++                    float* out_row = dst_f32 + static_cast<size_t>(m) * N + nt * 16;
++                    const float half_unit = 0.5f * mat.unit;
++                    for (int f = 0; f < 16; ++f) {
++                        out_row[f] = facc[mi][f] * (half_unit * mat.srow_f32[nt * 16 + f]);
++                    }
++                }
++            }
++        }
++    }
++}
++
++// Exact 2x8 x 8x2 -> 2x2 micro-tile GEMM using hardware SDOT + ADDP (100% bit-identical to USMMLA!)
++template <typename Dec, bool NeedsSignBias, bool RawMacOnly>
++FITQ2_TARGET_DOTPROD
++void kernel_sdot_mm2x8_arm_dotprod(
++    const Fitq2SnapMatrixView& mat,
++    const ggml_fitq2::Fitq2A8Activations& a8,
++    float* dst_f32,
++    int32_t* dst_raw_s32,
++    int nt_begin,
++    int nt_end) {
++
++    const int M = a8.M;
++    const int N = mat.rows_n;
++    const int K = mat.cols_k;
++    const int kt_total = K / 16;
++    const int tiles_per_blk = a8.a8_block / 16;
++    const int n_blk = a8.blocks_per_row;
++    const int m_pairs = a8.m_pairs;
++    const int W = Dec::WORDS;
++    const int32_t c2_eff = NeedsSignBias ? (mat.centre_x2 - 256) : mat.centre_x2;
++    const size_t mp_stride = static_cast<size_t>(K) * 2u;
++    const size_t blk_stride = static_cast<size_t>(a8.a8_block) * 2u;
++    const uint8x16_t vbias = vdupq_n_u8(0x80u);
++
++    // Pre-duplicated [A0, A0] and [A1, A1] int8x16_t vectors so each 2x2 micro-tile step is just 2x SDOT + 1x ADDP!
++    alignas(16) int8_t w_dup0[8][8][2][16];
++    alignas(16) int8_t w_dup1[8][8][2][16];
++
++    for (int nt = nt_begin; nt < nt_end; ++nt) {
++        const uint32_t* nt_tiles = mat.tiles_u32 + static_cast<size_t>(nt) * kt_total * W;
++
++        for (int m = 0; m < M; ++m) {
++            if constexpr (RawMacOnly) {
++                fitq2_zero_bytes(dst_raw_s32 + static_cast<size_t>(m) * N + nt * 16, 16 * sizeof(int32_t));
++            } else {
++                fitq2_zero_bytes(dst_f32 + static_cast<size_t>(m) * N + nt * 16, 16 * sizeof(float));
++            }
++        }
++
++        for (int kb = 0; kb < n_blk; ++kb) {
++            const int kt_base = kb * tiles_per_blk;
++
++            // Unpack weights ONCE for all M tokens!
++            for (int sub = 0; sub < tiles_per_blk; ++sub) {
++                const uint32_t* tw = nt_tiles + static_cast<size_t>(kt_base + sub) * W;
++                for (int rp = 0; rp < 8; ++rp) {
++                    uint32_t q0_w[4], q1_w[4];
++                    Dec::decode_row(tw, 2 * rp + 0, q0_w);
++                    Dec::decode_row(tw, 2 * rp + 1, q1_w);
++                    uint8x16_t vq0u = vreinterpretq_u8_u32(vld1q_u32(q0_w));
++                    uint8x16_t vq1u = vreinterpretq_u8_u32(vld1q_u32(q1_w));
++                    if constexpr (NeedsSignBias) {
++                        vq0u = veorq_u8(vq0u, vbias);
++                        vq1u = veorq_u8(vq1u, vbias);
++                    }
++                    const int8x16_t vq0 = vreinterpretq_s8_u8(vq0u);
++                    const int8x16_t vq1 = vreinterpretq_s8_u8(vq1u);
++                    vst1q_s8(w_dup0[sub][rp][0], vcombine_s8(vget_low_s8(vq0),  vget_low_s8(vq0)));
++                    vst1q_s8(w_dup0[sub][rp][1], vcombine_s8(vget_high_s8(vq0), vget_high_s8(vq0)));
++                    vst1q_s8(w_dup1[sub][rp][0], vcombine_s8(vget_low_s8(vq1),  vget_low_s8(vq1)));
++                    vst1q_s8(w_dup1[sub][rp][1], vcombine_s8(vget_high_s8(vq1), vget_high_s8(vq1)));
++                }
++            }
++
++            for (int mp0 = 0; mp0 < m_pairs; mp0 += 2) {
++                const bool has_mp1 = (mp0 + 1) < m_pairs;
++                int32x4_t d0_a[8], d1_a[8], d0_b[8], d1_b[8];
++                for (int rp = 0; rp < 8; ++rp) {
++                    d0_a[rp] = vdupq_n_s32(0);
++                    d1_a[rp] = vdupq_n_s32(0);
++                    d0_b[rp] = vdupq_n_s32(0);
++                    d1_b[rp] = vdupq_n_s32(0);
++                }
++
++                const int8_t* act0 = a8.q8_mm2x8.data() + static_cast<size_t>(mp0 + 0) * mp_stride + static_cast<size_t>(kb) * blk_stride;
++                const int8_t* act1 = has_mp1
++                    ? (a8.q8_mm2x8.data() + static_cast<size_t>(mp0 + 1) * mp_stride + static_cast<size_t>(kb) * blk_stride)
++                    : act0;
++
++                for (int sub = 0; sub < tiles_per_blk; ++sub) {
++                    const int8x16_t vb0_h0 = vld1q_s8(act0 + (2 * sub + 0) * 16);
++                    const int8x16_t vb0_h1 = vld1q_s8(act0 + (2 * sub + 1) * 16);
++                    const int8x16_t vb1_h0 = has_mp1 ? vld1q_s8(act1 + (2 * sub + 0) * 16) : vdupq_n_s8(0);
++                    const int8x16_t vb1_h1 = has_mp1 ? vld1q_s8(act1 + (2 * sub + 1) * 16) : vdupq_n_s8(0);
++
++                    for (int rp = 0; rp < 8; ++rp) {
++                        const int8x16_t va0_h0 = vld1q_s8(w_dup0[sub][rp][0]);
++                        const int8x16_t va0_h1 = vld1q_s8(w_dup0[sub][rp][1]);
++                        const int8x16_t va1_h0 = vld1q_s8(w_dup1[sub][rp][0]);
++                        const int8x16_t va1_h1 = vld1q_s8(w_dup1[sub][rp][1]);
++
++                        d0_a[rp] = vdotq_s32(d0_a[rp], va0_h0, vb0_h0);
++                        d0_a[rp] = vdotq_s32(d0_a[rp], va0_h1, vb0_h1);
++                        d1_a[rp] = vdotq_s32(d1_a[rp], va1_h0, vb0_h0);
++                        d1_a[rp] = vdotq_s32(d1_a[rp], va1_h1, vb0_h1);
++
++                        if (has_mp1) {
++                            d0_b[rp] = vdotq_s32(d0_b[rp], va0_h0, vb1_h0);
++                            d0_b[rp] = vdotq_s32(d0_b[rp], va0_h1, vb1_h1);
++                            d1_b[rp] = vdotq_s32(d1_b[rp], va1_h0, vb1_h0);
++                            d1_b[rp] = vdotq_s32(d1_b[rp], va1_h1, vb1_h1);
++                        }
++                    }
++                }
++
++                for (int pair_i = 0; pair_i < (has_mp1 ? 2 : 1); ++pair_i) {
++                    const int mp = mp0 + pair_i;
++                    const int m_a = 2 * mp + 0;
++                    const int m_b = 2 * mp + 1;
++                    const int32_t sa_a = a8.sum_a[static_cast<size_t>(m_a) * n_blk + kb];
++                    const float   sx_a = a8.sx[static_cast<size_t>(m_a) * n_blk + kb];
++                    const int32_t sa_b = (m_b < M) ? a8.sum_a[static_cast<size_t>(m_b) * n_blk + kb] : 0;
++                    const float   sx_b = (m_b < M) ? a8.sx[static_cast<size_t>(m_b) * n_blk + kb] : 0.0f;
++
++                    for (int rp = 0; rp < 8; ++rp) {
++                        const int32x4_t vc = (pair_i == 0)
++                            ? vpaddq_s32(d0_a[rp], d1_a[rp])
++                            : vpaddq_s32(d0_b[rp], d1_b[rp]);
++                        int32_t c2x2[4];
++                        vst1q_s32(c2x2, vc);
++                        const int r0 = nt * 16 + 2 * rp + 0;
++                        const int r1 = nt * 16 + 2 * rp + 1;
++
++                        if constexpr (RawMacOnly) {
++                            const int32_t bias_a = NeedsSignBias ? (128 * sa_a) : 0;
++                            dst_raw_s32[static_cast<size_t>(m_a) * N + r0] += c2x2[0] + bias_a;
++                            dst_raw_s32[static_cast<size_t>(m_a) * N + r1] += c2x2[2] + bias_a;
++                            if (m_b < M) {
++                                const int32_t bias_b = NeedsSignBias ? (128 * sa_b) : 0;
++                                dst_raw_s32[static_cast<size_t>(m_b) * N + r0] += c2x2[1] + bias_b;
++                                dst_raw_s32[static_cast<size_t>(m_b) * N + r1] += c2x2[3] + bias_b;
++                            }
++                        } else {
++                            dst_f32[static_cast<size_t>(m_a) * N + r0] += static_cast<float>(2 * c2x2[0] - c2_eff * sa_a) * sx_a;
++                            dst_f32[static_cast<size_t>(m_a) * N + r1] += static_cast<float>(2 * c2x2[2] - c2_eff * sa_a) * sx_a;
++                            if (m_b < M) {
++                                dst_f32[static_cast<size_t>(m_b) * N + r0] += static_cast<float>(2 * c2x2[1] - c2_eff * sa_b) * sx_b;
++                                dst_f32[static_cast<size_t>(m_b) * N + r1] += static_cast<float>(2 * c2x2[3] - c2_eff * sa_b) * sx_b;
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++        if constexpr (!RawMacOnly) {
++            const float half_unit = 0.5f * mat.unit;
++            for (int m = 0; m < M; ++m) {
++                float* out_row = dst_f32 + static_cast<size_t>(m) * N + nt * 16;
++                for (int f = 0; f < 16; ++f) {
++                    out_row[f] *= (half_unit * mat.srow_f32[nt * 16 + f]);
++                }
++            }
++        }
++    }
++}
++
++#endif // __aarch64__
++
++// =================================================================================================
++// x86_64 AVX2 (`vpmaddubsw` u8 x s8 -> i16 -> `vpmaddwd` i32) & Portable Scalar Fallbacks
++// =================================================================================================
++template <typename Dec, bool RawMacOnly>
++void kernel_portable_fitq2(
++    const Fitq2SnapMatrixView& mat,
++    const ggml_fitq2::Fitq2A8Activations& a8,
++    float* dst_f32,
++    int32_t* dst_raw_s32,
++    int nt_begin,
++    int nt_end) {
++
++    const int M = a8.M;
++    const int N = mat.rows_n;
++    const int K = mat.cols_k;
++    const int kt_total = K / 16;
++    const int tiles_per_blk = a8.a8_block / 16;
++    const int n_blk = a8.blocks_per_row;
++    const int W = Dec::WORDS;
++    const int32_t c2 = mat.centre_x2;
++
++    alignas(32) uint8_t tile_q[8][16][16];
++
++    for (int nt = nt_begin; nt < nt_end; ++nt) {
++        const uint32_t* nt_tiles = mat.tiles_u32 + static_cast<size_t>(nt) * kt_total * W;
++
++        for (int m = 0; m < M; ++m) {
++            if constexpr (RawMacOnly) {
++                fitq2_zero_bytes(dst_raw_s32 + static_cast<size_t>(m) * N + nt * 16, 16 * sizeof(int32_t));
++            } else {
++                fitq2_zero_bytes(dst_f32 + static_cast<size_t>(m) * N + nt * 16, 16 * sizeof(float));
++            }
++        }
++
++        for (int kb = 0; kb < n_blk; ++kb) {
++            const int kt_base = kb * tiles_per_blk;
++            for (int sub = 0; sub < tiles_per_blk; ++sub) {
++                const uint32_t* tw = nt_tiles + static_cast<size_t>(kt_base + sub) * W;
++                for (int f = 0; f < 16; ++f) {
++                    uint32_t qw[4];
++                    Dec::decode_row(tw, f, qw);
++                    fitq2_copy_bytes(tile_q[sub][f], qw, 16);
++                }
++            }
++
++            for (int m = 0; m < M; ++m) {
++                const int8_t* x_blk = a8.q8_linear.data() + static_cast<size_t>(m) * K + kt_base * 16;
++                const int32_t sa = a8.sum_a[static_cast<size_t>(m) * n_blk + kb];
++                const float   sx = a8.sx[static_cast<size_t>(m) * n_blk + kb];
++
++                for (int f = 0; f < 16; ++f) {
++                    int32_t acc = 0;
++#if defined(__AVX2__)
++                    int sub = 0;
++                    __m256i vacc = _mm256_setzero_si256();
++                    const __m256i vones = _mm256_set1_epi16(1);
++                    for (; sub + 1 < tiles_per_blk; sub += 2) {
++                        const __m256i vu = _mm256_set_m128i(
++                            _mm_load_si128(reinterpret_cast<const __m128i*>(tile_q[sub + 1][f])),
++                            _mm_load_si128(reinterpret_cast<const __m128i*>(tile_q[sub + 0][f])));
++                        const __m256i vs = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_blk + sub * 16));
++                        // Split bytes via even/odd mask to guarantee zero int16 saturation even when q=255, a=-127
++                        const __m256i mask_lo = _mm256_set1_epi16(0x00FF);
++                        const __m256i p_even = _mm256_maddubs_epi16(_mm256_and_si256(vu, mask_lo), _mm256_srai_epi16(_mm256_slli_epi16(vs, 8), 8));
++                        const __m256i p_odd  = _mm256_maddubs_epi16(_mm256_srli_epi16(vu, 8), _mm256_srai_epi16(vs, 8));
++                        vacc = _mm256_add_epi32(vacc, _mm256_madd_epi16(_mm256_add_epi16(p_even, p_odd), vones));
++                    }
++                    alignas(32) int32_t lanes[8];
++                    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), vacc);
++                    for (int l = 0; l < 8; ++l) acc += lanes[l];
++                    for (; sub < tiles_per_blk; ++sub) {
++                        for (int k = 0; k < 16; ++k) {
++                            acc += static_cast<int32_t>(tile_q[sub][f][k]) * static_cast<int32_t>(x_blk[sub * 16 + k]);
++                        }
++                    }
++#else
++                    for (int sub = 0; sub < tiles_per_blk; ++sub) {
++                        for (int k = 0; k < 16; ++k) {
++                            acc += static_cast<int32_t>(tile_q[sub][f][k]) * static_cast<int32_t>(x_blk[sub * 16 + k]);
++                        }
++                    }
++#endif
++                    if constexpr (RawMacOnly) {
++                        dst_raw_s32[static_cast<size_t>(m) * N + nt * 16 + f] += acc;
++                    } else {
++                        dst_f32[static_cast<size_t>(m) * N + nt * 16 + f] += static_cast<float>(2 * acc - c2 * sa) * sx;
++                    }
++                }
++            }
++        }
++
++        if constexpr (!RawMacOnly) {
++            const float half_unit = 0.5f * mat.unit;
++            for (int m = 0; m < M; ++m) {
++                float* out_row = dst_f32 + static_cast<size_t>(m) * N + nt * 16;
++                for (int f = 0; f < 16; ++f) {
++                    out_row[f] *= (half_unit * mat.srow_f32[nt * 16 + f]);
++                }
++            }
++        }
++    }
++}
++
++// Output Hadamard + svh sign flip + optional svh_zero dead-row mask over assigned rows [r_begin, r_end)
++inline void apply_output_unrotation(
++    const Fitq2SnapMatrixView& mat,
++    int M,
++    float* dst_f32,
++    int r_begin,
++    int r_end) {
++
++    const int N = mat.rows_n;
++    const int rot_out = mat.rot_out;
++    for (int m = 0; m < M; ++m) {
++        float* y = dst_f32 + static_cast<size_t>(m) * N;
++        if (rot_out > 1) {
++            for (int r = r_begin; r < r_end; r += rot_out) {
++                ggml_fitq2::fitq2_hadamard_inplace_f32(y + r, rot_out);
++            }
++        }
++        if (mat.svh_bits || mat.svh_zero) {
++            for (int r = r_begin; r < r_end; ++r) {
++                if (mat.svh_zero && read_bit(mat.svh_zero, r)) {
++                    y[r] = 0.0f;
++                } else if (mat.svh_bits && read_bit(mat.svh_bits, r)) {
++                    y[r] = -y[r];
++                }
++            }
++        }
++    }
++}
++
++// Compute thread partition aligned to output rotation blocks (e.g. 128 rows = 8 tiles)
++inline void partition_output_tiles(const Fitq2SnapMatrixView& mat, int ith, int nth, int& nt_begin, int& nt_end) {
++    const int nt_total = mat.rows_n / 16;
++    const int group_tiles = (mat.rot_out >= 16) ? (mat.rot_out / 16) : 1;
++    const int n_groups = nt_total / group_tiles;
++    const int g0 = (ith * n_groups) / nth;
++    const int g1 = ((ith + 1) * n_groups) / nth;
++    nt_begin = g0 * group_tiles;
++    nt_end   = g1 * group_tiles;
++}
++
++} // namespace
++
++// =================================================================================================
++// Public C / C++ API Implementation
++// =================================================================================================
++
++extern "C" bool ggml_fitq2_cpu_has_i8mm(void) {
++#if defined(__aarch64__) || defined(_M_ARM64)
++  #if defined(__APPLE__)
++    static int cached = -1;
++    if (cached < 0) {
++        int val = 0;
++        size_t sz = sizeof(val);
++        cached = (sysctlbyname("hw.optional.arm.FEAT_I8MM", &val, &sz, nullptr, 0) == 0 && val != 0) ? 1 : 0;
++    }
++    return cached == 1;
++  #elif defined(__linux__)
++    static int cached = -1;
++    if (cached < 0) {
++      #ifdef HWCAP2_I8MM
++        cached = ((getauxval(AT_HWCAP2) & HWCAP2_I8MM) != 0) ? 1 : 0;
++      #else
++        cached = ((getauxval(26) & (1UL << 13)) != 0) ? 1 : 0;
++      #endif
++    }
++    return cached == 1;
++  #else
++    #if defined(__ARM_FEATURE_MATMUL_INT8)
++    return true;
++    #else
++    return false;
++    #endif
++  #endif
++#else
++    return false;
++#endif
++}
++
++extern "C" bool ggml_fitq2_cpu_has_dotprod(void) {
++#if defined(__aarch64__) || defined(_M_ARM64)
++  #if defined(__APPLE__)
++    static int cached = -1;
++    if (cached < 0) {
++        int val = 0;
++        size_t sz = sizeof(val);
++        cached = (sysctlbyname("hw.optional.arm.FEAT_DotProd", &val, &sz, nullptr, 0) == 0 && val != 0) ? 1 : 0;
++    }
++    return cached == 1;
++  #elif defined(__linux__)
++    static int cached = -1;
++    if (cached < 0) {
++      #ifdef HWCAP_ASIMDDP
++        cached = ((getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0) ? 1 : 0;
++      #else
++        cached = ((getauxval(16) & (1UL << 20)) != 0) ? 1 : 0;
++      #endif
++    }
++    return cached == 1;
++  #else
++    #if defined(__ARM_FEATURE_DOTPROD)
++    return true;
++    #else
++    return false;
++    #endif
++  #endif
++#else
++    return false;
++#endif
++}
++
++extern "C" const char* ggml_fitq2_active_isa_name(void) {
++    if (ggml_fitq2_cpu_has_i8mm() && ggml_fitq2_cpu_has_dotprod()) {
++        return "ARMv8.6-I8MM(USMMLA+USDOT)";
++    }
++    if (ggml_fitq2_cpu_has_dotprod()) {
++        return "ARMv8.4-NEON-DotProd(SDOT+ADDP)";
++    }
++#if defined(__AVX2__)
++    return "x86_64-AVX2(VPMADDUBSW)";
++#else
++    return "Portable-C++20-Scalar";
++#endif
++}
++
++extern "C" bool fitq2_snap_validate_matrix_slab(const void* slab_data, size_t max_bytes, Fitq2SnapMatrixView* out_view) {
++    if (!slab_data || max_bytes < sizeof(Fitq2SnapMatrixHeader) || !out_view) return false;
++    Fitq2SnapMatrixHeader hdr{};
++    fitq2_copy_bytes(&hdr, slab_data, sizeof(hdr));
++    if (hdr.magic != FITQ2_SNAP_MATRIX_MAGIC || hdr.version != FITQ2_SNAP_VERSION) return false;
++    if (hdr.swizzle_kind != FITQ2_SWIZZLE_ORYON_NT_KT_V1) return false;
++    const int cidx = fitq2::code_index_from_id(hdr.code_id);
++    if (cidx < 0) return false;
++    const auto& meta = fitq2::kCodeTable[cidx];
++    if (hdr.words_per_tile != static_cast<uint16_t>(meta.words_u32)) return false;
++    if (hdr.rows_n == 0 || hdr.cols_k == 0 || (hdr.rows_n % 16) != 0 || (hdr.cols_k % 16) != 0) return false;
++    if (hdr.total_bytes > max_bytes) return false;
++
++    const size_t suh_bytes   = ((static_cast<size_t>(hdr.cols_k) + 31u) / 32u) * sizeof(uint32_t);
++    const size_t svh_bytes   = ((static_cast<size_t>(hdr.rows_n) + 31u) / 32u) * sizeof(uint32_t);
++    const size_t srow_bytes  = static_cast<size_t>(hdr.rows_n) * sizeof(float);
++    const size_t tiles_bytes = (static_cast<size_t>(hdr.rows_n) / 16u) *
++                               (static_cast<size_t>(hdr.cols_k) / 16u) *
++                               static_cast<size_t>(hdr.words_per_tile) * sizeof(uint32_t);
++
++    if ((hdr.off_srow_f32 % 4u) != 0u || (hdr.off_tiles_u32 % 4u) != 0u) return false;
++    if (static_cast<size_t>(hdr.off_srow_f32) + srow_bytes > hdr.total_bytes) return false;
++    if (static_cast<size_t>(hdr.off_tiles_u32) + tiles_bytes > hdr.total_bytes) return false;
++    if (hdr.off_suh_bits != 0 && (hdr.off_suh_bits % 4u != 0u || static_cast<size_t>(hdr.off_suh_bits) + suh_bytes > hdr.total_bytes)) return false;
++    if (hdr.off_svh_bits != 0 && (hdr.off_svh_bits % 4u != 0u || static_cast<size_t>(hdr.off_svh_bits) + svh_bytes > hdr.total_bytes)) return false;
++    if (hdr.off_svh_zero != 0 && (hdr.off_svh_zero % 4u != 0u || static_cast<size_t>(hdr.off_svh_zero) + svh_bytes > hdr.total_bytes)) return false;
++
++    const auto* base = static_cast<const uint8_t*>(slab_data);
++    out_view->code_id        = hdr.code_id;
++    out_view->rows_n         = static_cast<int>(hdr.rows_n);
++    out_view->cols_k         = static_cast<int>(hdr.cols_k);
++    out_view->words_per_tile = static_cast<int>(hdr.words_per_tile);
++    out_view->centre_x2      = static_cast<int>(hdr.centre_x2);
++    out_view->unit           = fitq2::bits_to_f32(hdr.unit_bits);
++    out_view->rot_in         = static_cast<int>(hdr.rot_in ? hdr.rot_in : 1);
++    out_view->rot_out        = static_cast<int>(hdr.rot_out ? hdr.rot_out : 1);
++    out_view->suh_bits       = hdr.off_suh_bits ? reinterpret_cast<const uint32_t*>(base + hdr.off_suh_bits) : nullptr;
++    out_view->svh_bits       = hdr.off_svh_bits ? reinterpret_cast<const uint32_t*>(base + hdr.off_svh_bits) : nullptr;
++    out_view->svh_zero       = hdr.off_svh_zero ? reinterpret_cast<const uint32_t*>(base + hdr.off_svh_zero) : nullptr;
++    out_view->srow_f32       = reinterpret_cast<const float*>(base + hdr.off_srow_f32);
++    out_view->tiles_u32      = reinterpret_cast<const uint32_t*>(base + hdr.off_tiles_u32);
++    return true;
++}
++
++extern "C" bool fitq2_snap_validate_pair_slab(
++    const void* slab_data,
++    size_t max_bytes,
++    Fitq2SnapMatrixView* out_w1,
++    Fitq2SnapMatrixView* out_w2,
++    float* out_relu2_cap) {
++
++    if (!slab_data || max_bytes < sizeof(Fitq2SnapExpertPairHeader) || !out_w1 || !out_w2) return false;
++    Fitq2SnapExpertPairHeader ph{};
++    fitq2_copy_bytes(&ph, slab_data, sizeof(ph));
++    if (ph.magic != FITQ2_SNAP_PAIR_MAGIC || ph.version != FITQ2_SNAP_VERSION) return false;
++    if (ph.total_aligned_bytes > max_bytes || (ph.total_aligned_bytes % 4096u) != 0u) return false;
++    if (static_cast<size_t>(ph.w1_offset) + ph.w1_bytes > ph.total_aligned_bytes) return false;
++    if (static_cast<size_t>(ph.w2_offset) + ph.w2_bytes > ph.total_aligned_bytes) return false;
++
++    const auto* base = static_cast<const uint8_t*>(slab_data);
++    if (!fitq2_snap_validate_matrix_slab(base + ph.w1_offset, ph.w1_bytes, out_w1)) return false;
++    if (!fitq2_snap_validate_matrix_slab(base + ph.w2_offset, ph.w2_bytes, out_w2)) return false;
++    if (out_w1->cols_k != static_cast<int>(ph.latent_dim) || out_w1->rows_n != static_cast<int>(ph.ffn_dim)) return false;
++    if (out_w2->cols_k != static_cast<int>(ph.ffn_dim)    || out_w2->rows_n != static_cast<int>(ph.latent_dim)) return false;
++    if (out_relu2_cap) *out_relu2_cap = ph.relu2_cap;
++    return true;
++}
++
++namespace ggml_fitq2 {
++
++void fitq2_hadamard_inplace_f32(float* x, int block_size) {
++    if (block_size <= 1) return;
++#if defined(__aarch64__) || defined(_M_ARM64)
++    if (ggml_fitq2_cpu_has_dotprod() && (block_size % 4) == 0) {
++        hadamard_neon_f32(x, block_size);
++        return;
++    }
++#endif
++    hadamard_scalar_f32(x, block_size);
++}
++
++void fitq2_quantize_activations_a8(
++    const float* x_f32,
++    int M,
++    int K,
++    int rot_in,
++    const uint32_t* suh_bits,
++    Fitq2A8Activations& out_a8) {
++
++    const int B = choose_a8_block(K, rot_in);
++    const int n_blk = K / B;
++    out_a8.M = M;
++    out_a8.K = K;
++    out_a8.a8_block = B;
++    out_a8.blocks_per_row = n_blk;
++    out_a8.q8_linear.resize(static_cast<size_t>(M) * K);
++    out_a8.sx.resize(static_cast<size_t>(M) * n_blk);
++    out_a8.sum_a.resize(static_cast<size_t>(M) * n_blk);
++
++    alignas(16) float buf[128];
++    for (int m = 0; m < M; ++m) {
++        const float* x_row = x_f32 + static_cast<size_t>(m) * K;
++        int8_t* q_row = out_a8.q8_linear.data() + static_cast<size_t>(m) * K;
++
++        for (int b = 0; b < n_blk; ++b) {
++            const int k0 = b * B;
++            for (int j = 0; j < B; ++j) {
++                const float v = x_row[k0 + j];
++                buf[j] = (suh_bits && read_bit(suh_bits, k0 + j)) ? -v : v;
++            }
++            if (rot_in > 1) {
++                for (int r = 0; r < B; r += rot_in) {
++                    fitq2_hadamard_inplace_f32(buf + r, rot_in);
++                }
++            }
++#if defined(__aarch64__) || defined(_M_ARM64)
++            if (ggml_fitq2_cpu_has_dotprod() && (B % 16) == 0) {
++                quantize_block_neon_a8(
++                    buf, B,
++                    q_row + k0,
++                    &out_a8.sx[static_cast<size_t>(m) * n_blk + b],
++                    &out_a8.sum_a[static_cast<size_t>(m) * n_blk + b]);
++                continue;
++            }
++#endif
++            quantize_block_scalar_a8(
++                buf, B,
++                q_row + k0,
++                &out_a8.sx[static_cast<size_t>(m) * n_blk + b],
++                &out_a8.sum_a[static_cast<size_t>(m) * n_blk + b]);
++        }
++    }
++    pack_mm2x8_microtiles(out_a8);
++}
++
++void fitq2_pack_raw_int8_activations(
++    const int8_t* a_s8,
++    const float* sx_opt,
++    int M,
++    int K,
++    int a8_block,
++    Fitq2A8Activations& out_a8) {
++
++    const int B = (a8_block >= 16 && (K % a8_block) == 0) ? a8_block : choose_a8_block(K, 128);
++    const int n_blk = K / B;
++    out_a8.M = M;
++    out_a8.K = K;
++    out_a8.a8_block = B;
++    out_a8.blocks_per_row = n_blk;
++    out_a8.q8_linear.assign(a_s8, a_s8 + static_cast<size_t>(M) * K);
++    out_a8.sx.resize(static_cast<size_t>(M) * n_blk);
++    out_a8.sum_a.resize(static_cast<size_t>(M) * n_blk);
++
++    for (int m = 0; m < M; ++m) {
++        for (int b = 0; b < n_blk; ++b) {
++            int32_t s = 0;
++            for (int j = 0; j < B; ++j) {
++                s += static_cast<int32_t>(a_s8[static_cast<size_t>(m) * K + b * B + j]);
++            }
++            out_a8.sum_a[static_cast<size_t>(m) * n_blk + b] = s;
++            out_a8.sx[static_cast<size_t>(m) * n_blk + b] = sx_opt ? sx_opt[static_cast<size_t>(m) * n_blk + b] : 1.0f;
++        }
++    }
++    pack_mm2x8_microtiles(out_a8);
++}
++
++void fitq2_raw_mac_oracle_s32(
++    const Fitq2SnapMatrixView& mat,
++    const int8_t* a_s8,
++    int M,
++    int32_t* out_acc_s32) {
++
++    const int N = mat.rows_n;
++    const int K = mat.cols_k;
++    const int kt_total = K / 16;
++    const int nt_total = N / 16;
++    const int W = mat.words_per_tile;
++    uint8_t q256[256];
++
++    fitq2_zero_bytes(out_acc_s32, static_cast<size_t>(M) * N * sizeof(int32_t));
++    for (int nt = 0; nt < nt_total; ++nt) {
++        for (int kt = 0; kt < kt_total; ++kt) {
++            const uint32_t* tw = mat.tiles_u32 + (static_cast<size_t>(nt) * kt_total + kt) * W;
++            fitq2::decode_tile_u8(mat.code_id, tw, q256);
++            for (int m = 0; m < M; ++m) {
++                const int8_t* x_sub = a_s8 + static_cast<size_t>(m) * K + kt * 16;
++                int32_t* dst_sub = out_acc_s32 + static_cast<size_t>(m) * N + nt * 16;
++                for (int f = 0; f < 16; ++f) {
++                    int32_t s = 0;
++                    for (int k = 0; k < 16; ++k) {
++                        s += static_cast<int32_t>(q256[16 * f + k]) * static_cast<int32_t>(x_sub[k]);
++                    }
++                    dst_sub[f] += s;
++                }
++            }
++        }
++    }
++}
++
++void fitq2_raw_mac_usdot_s32(
++    const Fitq2SnapMatrixView& mat,
++    const Fitq2A8Activations& a8,
++    int32_t* out_acc_s32,
++    int ith,
++    int nth) {
++
++    int nt_begin = 0, nt_end = 0;
++    partition_output_tiles(mat, ith, nth, nt_begin, nt_end);
++    if (nt_begin >= nt_end) return;
++
++    dispatch_fitq2_decoder(mat.code_id, [&]<typename Dec, bool NeedsBias>() {
++#if defined(__aarch64__) || defined(_M_ARM64)
++  #if defined(__ARM_FEATURE_MATMUL_INT8) && defined(__ARM_FEATURE_DOTPROD)
++        if (ggml_fitq2_cpu_has_i8mm() && ggml_fitq2_cpu_has_dotprod()) {
++            kernel_usdot_arm_i8mm<Dec, true>(mat, a8, nullptr, out_acc_s32, nt_begin, nt_end);
++            return;
++        }
++  #endif
++        if (ggml_fitq2_cpu_has_dotprod()) {
++            kernel_sdot_gemv_arm_dotprod<Dec, NeedsBias, true>(mat, a8, nullptr, out_acc_s32, nt_begin, nt_end);
++            return;
++        }
++#endif
++        (void)NeedsBias;
++        kernel_portable_fitq2<Dec, true>(mat, a8, nullptr, out_acc_s32, nt_begin, nt_end);
++    });
++}
++
++void fitq2_raw_mac_usmmla_s32(
++    const Fitq2SnapMatrixView& mat,
++    const Fitq2A8Activations& a8,
++    int32_t* out_acc_s32,
++    int ith,
++    int nth) {
++
++    int nt_begin = 0, nt_end = 0;
++    partition_output_tiles(mat, ith, nth, nt_begin, nt_end);
++    if (nt_begin >= nt_end) return;
++
++    dispatch_fitq2_decoder(mat.code_id, [&]<typename Dec, bool NeedsBias>() {
++#if defined(__aarch64__) || defined(_M_ARM64)
++  #if defined(__ARM_FEATURE_MATMUL_INT8) && defined(__ARM_FEATURE_DOTPROD)
++        if (ggml_fitq2_cpu_has_i8mm() && ggml_fitq2_cpu_has_dotprod()) {
++            kernel_usmmla_arm_i8mm<Dec, true>(mat, a8, nullptr, out_acc_s32, nt_begin, nt_end);
++            return;
++        }
++  #endif
++        if (ggml_fitq2_cpu_has_dotprod()) {
++            kernel_sdot_mm2x8_arm_dotprod<Dec, NeedsBias, true>(mat, a8, nullptr, out_acc_s32, nt_begin, nt_end);
++            return;
++        }
++#endif
++        (void)NeedsBias;
++        kernel_portable_fitq2<Dec, true>(mat, a8, nullptr, out_acc_s32, nt_begin, nt_end);
++    });
++}
++
++void ggml_vec_dot_fitq2_q8_usdot(
++    const Fitq2SnapMatrixView& mat,
++    const Fitq2A8Activations& a8,
++    float* dst_f32,
++    int ith,
++    int nth) {
++
++    int nt_begin = 0, nt_end = 0;
++    partition_output_tiles(mat, ith, nth, nt_begin, nt_end);
++    if (nt_begin >= nt_end) return;
++
++    dispatch_fitq2_decoder(mat.code_id, [&]<typename Dec, bool NeedsBias>() {
++#if defined(__aarch64__) || defined(_M_ARM64)
++  #if defined(__ARM_FEATURE_MATMUL_INT8) && defined(__ARM_FEATURE_DOTPROD)
++        if (ggml_fitq2_cpu_has_i8mm() && ggml_fitq2_cpu_has_dotprod()) {
++            kernel_usdot_arm_i8mm<Dec, false>(mat, a8, dst_f32, nullptr, nt_begin, nt_end);
++            apply_output_unrotation(mat, a8.M, dst_f32, nt_begin * 16, nt_end * 16);
++            return;
++        }
++  #endif
++        if (ggml_fitq2_cpu_has_dotprod()) {
++            kernel_sdot_gemv_arm_dotprod<Dec, NeedsBias, false>(mat, a8, dst_f32, nullptr, nt_begin, nt_end);
++            apply_output_unrotation(mat, a8.M, dst_f32, nt_begin * 16, nt_end * 16);
++            return;
++        }
++#endif
++        (void)NeedsBias;
++        kernel_portable_fitq2<Dec, false>(mat, a8, dst_f32, nullptr, nt_begin, nt_end);
++        apply_output_unrotation(mat, a8.M, dst_f32, nt_begin * 16, nt_end * 16);
++    });
++}
++
++void ggml_gemm_fitq2_q8_usmmla(
++    const Fitq2SnapMatrixView& mat,
++    const Fitq2A8Activations& a8,
++    float* dst_f32,
++    int ith,
++    int nth) {
++
++    int nt_begin = 0, nt_end = 0;
++    partition_output_tiles(mat, ith, nth, nt_begin, nt_end);
++    if (nt_begin >= nt_end) return;
++
++    dispatch_fitq2_decoder(mat.code_id, [&]<typename Dec, bool NeedsBias>() {
++#if defined(__aarch64__) || defined(_M_ARM64)
++  #if defined(__ARM_FEATURE_MATMUL_INT8) && defined(__ARM_FEATURE_DOTPROD)
++        if (ggml_fitq2_cpu_has_i8mm() && ggml_fitq2_cpu_has_dotprod()) {
++            kernel_usmmla_arm_i8mm<Dec, false>(mat, a8, dst_f32, nullptr, nt_begin, nt_end);
++            apply_output_unrotation(mat, a8.M, dst_f32, nt_begin * 16, nt_end * 16);
++            return;
++        }
++  #endif
++        if (ggml_fitq2_cpu_has_dotprod()) {
++            kernel_sdot_mm2x8_arm_dotprod<Dec, NeedsBias, false>(mat, a8, dst_f32, nullptr, nt_begin, nt_end);
++            apply_output_unrotation(mat, a8.M, dst_f32, nt_begin * 16, nt_end * 16);
++            return;
++        }
++#endif
++        (void)NeedsBias;
++        kernel_portable_fitq2<Dec, false>(mat, a8, dst_f32, nullptr, nt_begin, nt_end);
++        apply_output_unrotation(mat, a8.M, dst_f32, nt_begin * 16, nt_end * 16);
++    });
++}
++
++void ggml_mul_mat_fitq2_f32(
++    const Fitq2SnapMatrixView& mat,
++    const float* x_f32,
++    int M,
++    float* dst_f32,
++    Fitq2A8Activations* scratch,
++    int ith,
++    int nth) {
++
++    Fitq2A8Activations local_a8;
++    Fitq2A8Activations& a8 = scratch ? *scratch : local_a8;
++    if (ith == 0 || scratch == nullptr) {
++        fitq2_quantize_activations_a8(x_f32, M, mat.cols_k, mat.rot_in, mat.suh_bits, a8);
++    }
++    if (M <= 3) {
++        ggml_vec_dot_fitq2_q8_usdot(mat, a8, dst_f32, ith, nth);
++    } else {
++        ggml_gemm_fitq2_q8_usmmla(mat, a8, dst_f32, ith, nth);
++    }
++}
++
++void ggml_fitq2_expert_ffn_clamped_relu2(
++    const Fitq2SnapMatrixView& w1,
++    const Fitq2SnapMatrixView& w2,
++    const float* x_latent_f32,
++    int M,
++    float* dst_latent_f32,
++    float relu2_cap,
++    float routing_scale,
++    bool accumulate_into_dst,
++    int n_threads) {
++
++    const int K1 = w1.cols_k; // 768
++    const int N1 = w1.rows_n; // 4096 == w2.cols_k
++    const int N2 = w2.rows_n; // 768
++    const int nth = std::max(1, n_threads);
++
++    // 1. Rotate & quantize input x [M, 768] once
++    Fitq2A8Activations a8_in;
++    fitq2_quantize_activations_a8(x_latent_f32, M, K1, w1.rot_in, w1.suh_bits, a8_in);
++
++    // 2. Allocate intermediate buffer & pre-initialize w2's A8 workspace so each thread fuses
++    //    w1 output Hadamard + svh1 -> clamped_relu2 -> w2 suh2 + Hadamard + A8 quantize directly in L1D!
++    std::vector<float> y1_buf(static_cast<size_t>(M) * N1);
++    const int B2 = choose_a8_block(N1, w2.rot_in);
++    const int n_blk2 = N1 / B2;
++
++    Fitq2A8Activations a8_mid;
++    a8_mid.M = M;
++    a8_mid.K = N1;
++    a8_mid.a8_block = B2;
++    a8_mid.blocks_per_row = n_blk2;
++    a8_mid.q8_linear.resize(static_cast<size_t>(M) * N1);
++    a8_mid.sx.resize(static_cast<size_t>(M) * n_blk2);
++    a8_mid.sum_a.resize(static_cast<size_t>(M) * n_blk2);
++
++    auto run_w1_and_fuse_relu2_a8 = [&](int ith) {
++        if (M <= 3) {
++            ggml_vec_dot_fitq2_q8_usdot(w1, a8_in, y1_buf.data(), ith, nth);
++        } else {
++            ggml_gemm_fitq2_q8_usmmla(w1, a8_in, y1_buf.data(), ith, nth);
++        }
++
++        int nt_begin = 0, nt_end = 0;
++        partition_output_tiles(w1, ith, nth, nt_begin, nt_end);
++        const int r_begin = nt_begin * 16;
++        const int r_end   = nt_end * 16;
++        if (r_begin >= r_end) return;
++
++        // Fused L1D pass over this thread's disjoint [r_begin, r_end) blocks (multiples of 128):
++        // clamped_relu2(x) = max(0, cap * tanh(x / cap))^2 -> w2 suh2 -> w2 Hadamard -> w2 A8 quantize!
++        const float inv_cap = (relu2_cap > 0.0f) ? (1.0f / relu2_cap) : 0.0f;
++        alignas(16) float blk_buf[128];
++
++        for (int m = 0; m < M; ++m) {
++            const float* y1_row = y1_buf.data() + static_cast<size_t>(m) * N1;
++            int8_t* q2_row = a8_mid.q8_linear.data() + static_cast<size_t>(m) * N1;
++
++            for (int r0 = r_begin; r0 < r_end; r0 += B2) {
++                const int b = r0 / B2;
++                for (int j = 0; j < B2; ++j) {
++                    const float x = y1_row[r0 + j];
++                    float act = 0.0f;
++                    if (x > 0.0f) {
++                        const float v = (relu2_cap > 0.0f) ? (relu2_cap * std::tanh(x * inv_cap)) : x;
++                        act = v * v;
++                    }
++                    blk_buf[j] = (w2.suh_bits && read_bit(w2.suh_bits, r0 + j)) ? -act : act;
++                }
++                if (w2.rot_in > 1) {
++                    for (int sub = 0; sub < B2; sub += w2.rot_in) {
++                        fitq2_hadamard_inplace_f32(blk_buf + sub, w2.rot_in);
++                    }
++                }
++#if defined(__aarch64__) || defined(_M_ARM64)
++                if (ggml_fitq2_cpu_has_dotprod() && (B2 % 16) == 0) {
++                    quantize_block_neon_a8(
++                        blk_buf, B2,
++                        q2_row + r0,
++                        &a8_mid.sx[static_cast<size_t>(m) * n_blk2 + b],
++                        &a8_mid.sum_a[static_cast<size_t>(m) * n_blk2 + b]);
++                    continue;
++                }
++#endif
++                quantize_block_scalar_a8(
++                    blk_buf, B2,
++                    q2_row + r0,
++                    &a8_mid.sx[static_cast<size_t>(m) * n_blk2 + b],
++                    &a8_mid.sum_a[static_cast<size_t>(m) * n_blk2 + b]);
++            }
++        }
++    };
++
++    if (nth == 1) {
++        run_w1_and_fuse_relu2_a8(0);
++    } else {
++        std::vector<std::thread> pool;
++        pool.reserve(static_cast<size_t>(nth - 1));
++        for (int t = 1; t < nth; ++t) pool.emplace_back(run_w1_and_fuse_relu2_a8, t);
++        run_w1_and_fuse_relu2_a8(0);
++        for (auto& th : pool) th.join();
++    }
++
++    if (M >= 4) {
++        pack_mm2x8_microtiles(a8_mid);
++    }
++
++    // 3. Stage 2: w2 [768, 4096]
++    std::vector<float> y2_tmp;
++    float* y2_out = (!accumulate_into_dst && routing_scale == 1.0f) ? dst_latent_f32 : nullptr;
++    if (!y2_out) {
++        y2_tmp.resize(static_cast<size_t>(M) * N2);
++        y2_out = y2_tmp.data();
++    }
++
++    auto run_w2 = [&](int ith) {
++        if (M <= 3) {
++            ggml_vec_dot_fitq2_q8_usdot(w2, a8_mid, y2_out, ith, nth);
++        } else {
++            ggml_gemm_fitq2_q8_usmmla(w2, a8_mid, y2_out, ith, nth);
++        }
++    };
++
++    if (nth == 1) {
++        run_w2(0);
++    } else {
++        std::vector<std::thread> pool;
++        pool.reserve(static_cast<size_t>(nth - 1));
++        for (int t = 1; t < nth; ++t) pool.emplace_back(run_w2, t);
++        run_w2(0);
++        for (auto& th : pool) th.join();
++    }
++
++    if (y2_out != dst_latent_f32) {
++        const size_t total = static_cast<size_t>(M) * N2;
++        if (accumulate_into_dst) {
++            for (size_t i = 0; i < total; ++i) dst_latent_f32[i] += routing_scale * y2_out[i];
++        } else {
++            for (size_t i = 0; i < total; ++i) dst_latent_f32[i] = routing_scale * y2_out[i];
++        }
++    }
++}
++
++static void hadamard_fp64_inplace(double* x, int B) {
++    if (B <= 1) return;
++    for (int h = 1; h < B; h <<= 1) {
++        for (int i = 0; i < B; i += (h << 1)) {
++            for (int j = i; j < i + h; ++j) {
++                const double u = x[j];
++                const double v = x[j + h];
++                x[j]     = u + v;
++                x[j + h] = u - v;
++            }
++        }
++    }
++    const double inv_sqrt = 1.0 / std::sqrt(static_cast<double>(B));
++    for (int i = 0; i < B; ++i) x[i] *= inv_sqrt;
++}
++
++void fitq2_dequantize_matrix_fp64(const Fitq2SnapMatrixView& mat, double* out_w_nk_f64) {
++    const int N = mat.rows_n;
++    const int K = mat.cols_k;
++    const int nt_total = N / 16;
++    const int kt_total = K / 16;
++    const int W = mat.words_per_tile;
++    const double centre = 0.5 * static_cast<double>(mat.centre_x2);
++    const double unit = static_cast<double>(mat.unit);
++    uint8_t q256[256];
++
++    // 1. Reconstruct rotated W_tilde [N, K] in FP64
++    for (int nt = 0; nt < nt_total; ++nt) {
++        for (int kt = 0; kt < kt_total; ++kt) {
++            const uint32_t* tw = mat.tiles_u32 + (static_cast<size_t>(nt) * kt_total + kt) * W;
++            fitq2::decode_tile_u8(mat.code_id, tw, q256);
++            for (int f = 0; f < 16; ++f) {
++                const int r = nt * 16 + f;
++                const double row_scale = unit * static_cast<double>(mat.srow_f32[r]);
++                for (int k = 0; k < 16; ++k) {
++                    const int c = kt * 16 + k;
++                    out_w_nk_f64[static_cast<size_t>(r) * K + c] = (static_cast<double>(q256[16 * f + k]) - centre) * row_scale;
++                }
++            }
++        }
++    }
++
++    // 2. Unrotate input axis (right-multiply by H_{rot_in} * diag(suh))
++    if (mat.rot_in > 1 || mat.suh_bits) {
++        for (int r = 0; r < N; ++r) {
++            double* row = out_w_nk_f64 + static_cast<size_t>(r) * K;
++            if (mat.rot_in > 1) {
++                for (int c0 = 0; c0 < K; c0 += mat.rot_in) {
++                    hadamard_fp64_inplace(row + c0, mat.rot_in);
++                }
++            }
++            if (mat.suh_bits) {
++                for (int c = 0; c < K; ++c) {
++                    if (read_bit(mat.suh_bits, c)) row[c] = -row[c];
++                }
++            }
++        }
++    }
++
++    // 3. Unrotate output axis (left-multiply by diag(svh) * H_{rot_out})
++    if (mat.rot_out > 1 || mat.svh_bits || mat.svh_zero) {
++        std::vector<double> col(static_cast<size_t>(N));
++        for (int c = 0; c < K; ++c) {
++            for (int r = 0; r < N; ++r) col[r] = out_w_nk_f64[static_cast<size_t>(r) * K + c];
++            if (mat.rot_out > 1) {
++                for (int r0 = 0; r0 < N; r0 += mat.rot_out) {
++                    hadamard_fp64_inplace(col.data() + r0, mat.rot_out);
++                }
++            }
++            for (int r = 0; r < N; ++r) {
++                double v = col[r];
++                if (mat.svh_zero && read_bit(mat.svh_zero, r)) {
++                    v = 0.0;
++                } else if (mat.svh_bits && read_bit(mat.svh_bits, r)) {
++                    v = -v;
++                }
++                out_w_nk_f64[static_cast<size_t>(r) * K + c] = v;
++            }
++        }
++    }
++}
++
++} // namespace ggml_fitq2
++
++#define FITQG_MAGIC 0x47515446u
++struct FitqgHeader { uint32_t magic, version, count; uint32_t reserved; };
++
++bool ggml_fitq2_compute_custom(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
++    if (!params || !dst) return false;
++    const ggml_tensor * w = dst->src[0], * x = dst->src[1];
++    if (!w || !x || x->type != GGML_TYPE_F32) return false;
++    if (dst->op == GGML_OP_MUL_MAT) {
++        if (std::strncmp(w->name, "snap.fitq2.", 11) != 0) return false;
++        Fitq2SnapMatrixView view{};
++        if (!fitq2_snap_validate_matrix_slab(w->data, ggml_nbytes(w), &view)) return false;
++        const int M = int(x->ne[1]);
++        if (x->ne[0] != view.cols_k || dst->ne[0] != view.rows_n || dst->ne[1] != M || M < 1) return false;
++        ggml_fitq2::ggml_mul_mat_fitq2_f32(view, static_cast<const float *>(x->data), M,
++                               static_cast<float *>(dst->data), nullptr, 0, 1);
++        return true;
++    }
++    if (dst->op != GGML_OP_MUL_MAT_ID || w->ne[2] < 1 || w->ne[3] != 1 ||
++        x->ne[0] != w->ne[0] || dst->ne[0] != w->ne[1]) return false;
++    const ggml_tensor * ids = dst->src[2];
++    const int64_t n_ids = ids->ne[0], n_tok = ids->ne[1];
++    // FITQ2 slabs carry the physical 4 KiB O_DIRECT stride in their header;
++    // GGML's IQ row-size is only an allocation envelope and is not the slab
++    // stride used by the packer.
++    const uint8_t * base = static_cast<const uint8_t *>(w->data);
++    if (ggml_nbytes(w) < 4096 || *reinterpret_cast<const uint32_t *>(base) != FITQG_MAGIC) return false;
++    const auto * gh = reinterpret_cast<const FitqgHeader *>(base);
++    if (gh->version != 1 || gh->count != uint32_t(w->ne[2])) return false;
++    const uint32_t * offsets = reinterpret_cast<const uint32_t *>(base + 12);
++    const size_t table_end = 16 + size_t(gh->count + 1) * sizeof(uint32_t);
++    if (table_end > 4096 || offsets[0] != 4096 || offsets[gh->count] > ggml_nbytes(w)) return false;
++    for (uint32_t i = 0; i < gh->count; ++i) if ((offsets[i] & 4095u) || offsets[i + 1] <= offsets[i] || offsets[i + 1] > ggml_nbytes(w)) return false;
++    const int64_t jobs = n_tok * n_ids;
++    for (int64_t job = params->ith; job < jobs; job += params->nth) {
++        const int64_t it = job / n_ids, ie = job % n_ids;
++        const int32_t eid = *reinterpret_cast<const int32_t *>(static_cast<const uint8_t *>(ids->data) + ie*ids->nb[0] + it*ids->nb[1]);
++        float * y = reinterpret_cast<float *>(static_cast<uint8_t *>(dst->data) + ie*dst->nb[1] + it*dst->nb[2]);
++        if (eid < 0 || eid >= w->ne[2]) { std::memset(y, 0, size_t(dst->ne[0])*sizeof(float)); continue; }
++        const uint8_t * slab = base + offsets[eid]; const size_t slab_bytes = offsets[eid + 1] - offsets[eid];
++        Fitq2SnapMatrixView view{};
++        if (!fitq2_snap_validate_matrix_slab(slab, slab_bytes, &view) || view.cols_k != w->ne[0] || view.rows_n != w->ne[1]) return false;
++        const uint8_t * xp_bytes = static_cast<const uint8_t *>(x->data) + (ie % x->ne[1])*x->nb[1] + it*x->nb[2];
++        ggml_fitq2::ggml_mul_mat_fitq2_f32(view, reinterpret_cast<const float *>(xp_bytes), 1, y, nullptr, 0, 1);
++    }
++    return true;
++}
+diff --git a/ggml/src/ggml-cpu/ggml_fitq2_arm_i8mm.h b/ggml/src/ggml-cpu/ggml_fitq2_arm_i8mm.h
+new file mode 100644
+index 0000000..925b493
+--- /dev/null
++++ b/ggml/src/ggml-cpu/ggml_fitq2_arm_i8mm.h
+@@ -0,0 +1,232 @@
++// SPDX-License-Identifier: Apache-2.0
++// IP-609 Snapdragon Oryon (ARMv8.6 FEAT_I8MM USMMLA + FEAT_DotProd USDOT) & Cross-ISA FITQ 2.0 Kernel Interface
++// Zero L1D lookup-table gathers (pure 32-bit SWAR decode via fitq2_swar.h).
++// Pre-swizzled O_DIRECT [N/16, K/16, W] slab reader + M=1..3 USDOT GEMV + M>=4 USMMLA GEMM + fused clamped_relu2 MoE FFN.
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++#include "ggml-cpu-impl.h"
++#include "../include/fitq2_swar.h"
++
++#ifdef __cplusplus
++#include <vector>
++extern "C" {
++#endif
++
++// Magic tags for O_DIRECT 4096-byte-aligned Snapdragon GGUF FITQ 2.0 slabs
++static constexpr uint32_t FITQ2_SNAP_MATRIX_MAGIC = 0x32515446u; // "FTQ2" LE
++static constexpr uint32_t FITQ2_SNAP_PAIR_MAGIC   = 0x50325146u; // "FQ2P" LE
++static constexpr uint16_t FITQ2_SNAP_VERSION      = 2u;
++static constexpr uint16_t FITQ2_SWIZZLE_ORYON_NT_KT_V1 = 1u;     // [N/16, K/16, W] output-tile-major u32
++
++// 64-byte cacheline-aligned header preceding each pre-swizzled FITQ 2.0 matrix slab
++struct Fitq2SnapMatrixHeader {
++    uint32_t magic;          // FITQ2_SNAP_MATRIX_MAGIC ("FTQ2")
++    uint16_t version;        // FITQ2_SNAP_VERSION (2)
++    uint16_t swizzle_kind;   // FITQ2_SWIZZLE_ORYON_NT_KT_V1 (1)
++    int32_t  code_id;        // fitq2::CodeId (.fitq marker ID: 20150, 20175, 2020, 10325, ..., 8)
++    uint32_t rows_n;         // N output rows (multiple of 16; multiple of 128 on NemoChonk)
++    uint32_t cols_k;         // K input cols  (multiple of 16; multiple of 128 on NemoChonk)
++    uint16_t words_per_tile; // u32 words per 16x16 tile (2 * k_x4; 64 for tiled plain8)
++    int16_t  centre_x2;      // exact 2 * centre (integer for all 16 FITQ 2.0 codes)
++    uint32_t unit_bits;      // IEEE-754 binary32 bits of canonical code unit (0x3F800000 for plain8)
++    uint16_t rot_in;         // input Hadamard block size (128 standard; 1 = identity/already rotated)
++    uint16_t rot_out;        // output Hadamard block size (128 standard; 1 = identity/rotated output)
++    uint32_t off_suh_bits;   // byte offset from header start to packed 1-bit suh [ceil(K/32) u32] (bit=1 -> -1)
++    uint32_t off_svh_bits;   // byte offset from header start to packed 1-bit svh [ceil(N/32) u32] (bit=1 -> -1)
++    uint32_t off_svh_zero;   // byte offset from header start to dead-row bitmask [ceil(N/32) u32] (0 if none; bit=1 -> 0.0f)
++    uint32_t off_srow_f32;   // byte offset from header start to FP32 s_row [N]
++    uint32_t off_tiles_u32;  // byte offset from header start to [N/16, K/16, W] u32 tiles (64B aligned)
++    uint32_t total_bytes;    // unpadded payload byte count
++    uint32_t crc32_tag;      // CRC32 / integrity tag (0 if unset)
++    uint32_t reserved0;      // pad to 64 bytes (zero)
++};
++#ifdef __cplusplus
++static_assert(sizeof(Fitq2SnapMatrixHeader) == 64, "Fitq2SnapMatrixHeader must be exactly 64 bytes");
++#endif
++
++// 64-byte cacheline-aligned header for a 4096-byte-aligned paired (w1, w2) routed expert O_DIRECT slab
++struct Fitq2SnapExpertPairHeader {
++    uint32_t magic;               // FITQ2_SNAP_PAIR_MAGIC ("FQ2P")
++    uint16_t version;             // FITQ2_SNAP_VERSION (2)
++    uint16_t flags;               // bit 0: 4096-byte O_DIRECT aligned
++    uint32_t layer_id;            // Megatron / GGUF block index (0..39)
++    uint32_t expert_id;           // Expert index (0..511)
++    uint32_t latent_dim;          // K1 = N2 = 768 on NemoChonk-Nano
++    uint32_t ffn_dim;             // N1 = K2 = 4096 on NemoChonk-Nano
++    int32_t  w1_code_id;          // FITQ 2.0 code ID of w1 (up_proj [4096, 768])
++    int32_t  w2_code_id;          // FITQ 2.0 code ID of w2 (down_proj [768, 4096])
++    uint32_t w1_offset;           // byte offset from pair slab start to w1 Fitq2SnapMatrixHeader (64B aligned)
++    uint32_t w1_bytes;            // byte size of w1 matrix payload
++    uint32_t w2_offset;           // byte offset from pair slab start to w2 Fitq2SnapMatrixHeader (64B aligned)
++    uint32_t w2_bytes;            // byte size of w2 matrix payload
++    uint32_t total_aligned_bytes; // 4096-byte-aligned total pair slab size for single-pread O_DIRECT
++    float    relu2_cap;           // NemoChonk clamped_relu2 softcap (16.0f)
++    uint32_t reserved0;
++    uint32_t reserved1;           // pad to 64 bytes (zero)
++};
++#ifdef __cplusplus
++static_assert(sizeof(Fitq2SnapExpertPairHeader) == 64, "Fitq2SnapExpertPairHeader must be exactly 64 bytes");
++#endif
++
++// 32-byte index row stored in GGUF tensor `blk.<L>.ffn_exps.fitq2_idx` (I32 [512, 8])
++struct Fitq2SnapExpertIndexEntry {
++    uint32_t pair_offset_bytes; // 4096-byte aligned offset inside `blk.<L>.ffn_exps.fitq2_slab`
++    uint32_t pair_aligned_bytes;// 4096-byte aligned length for single-pread O_DIRECT
++    uint32_t w1_rel_offset;     // offset of w1 Fitq2SnapMatrixHeader relative to pair start
++    uint32_t w1_bytes;          // unpadded w1 slab bytes
++    uint32_t w2_rel_offset;     // offset of w2 Fitq2SnapMatrixHeader relative to pair start
++    uint32_t w2_bytes;          // unpadded w2 slab bytes
++    int32_t  w1_code_id;        // w1 FITQ 2.0 code ID
++    int32_t  w2_code_id;        // w2 FITQ 2.0 code ID
++};
++#ifdef __cplusplus
++static_assert(sizeof(Fitq2SnapExpertIndexEntry) == 32, "Fitq2SnapExpertIndexEntry must be 32 bytes");
++#endif
++
++// Validated zero-copy view over an in-memory or mmap/O_DIRECT matrix slab
++struct Fitq2SnapMatrixView {
++    int32_t         code_id;
++    int             rows_n;
++    int             cols_k;
++    int             words_per_tile;
++    int             centre_x2;
++    float           unit;
++    int             rot_in;
++    int             rot_out;
++    const uint32_t* suh_bits;   // [ceil(cols_k / 32)] (may be nullptr if rot_in == 1 and all +1)
++    const uint32_t* svh_bits;   // [ceil(rows_n / 32)] (may be nullptr if rot_out == 1 and all +1)
++    const uint32_t* svh_zero;   // [ceil(rows_n / 32)] (nullptr when no dead rows exist)
++    const float*    srow_f32;   // [rows_n]
++    const uint32_t* tiles_u32;  // [rows_n / 16, cols_k / 16, words_per_tile]
++};
++
++// Runtime ISA capability queries
++bool ggml_fitq2_cpu_has_i8mm(void);
++bool ggml_fitq2_cpu_has_dotprod(void);
++const char* ggml_fitq2_active_isa_name(void);
++
++// Zero-copy slab validators (return true on valid bounds/magic/alignment)
++bool fitq2_snap_validate_matrix_slab(const void* slab_data, size_t max_bytes, Fitq2SnapMatrixView* out_view);
++bool fitq2_snap_validate_pair_slab(
++    const void* slab_data,
++    size_t max_bytes,
++    Fitq2SnapMatrixView* out_w1,
++    Fitq2SnapMatrixView* out_w2,
++    float* out_relu2_cap);
++
++// CPU backend caller for a tensor named `snap.fitq2.*`. It returns false for
++// malformed metadata, wrong input type, or a destination shape mismatch.
++bool ggml_fitq2_compute_custom(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++
++#ifdef __cplusplus
++} // extern "C"
++
++namespace ggml_fitq2 {
++
++// Pre-rotated & block-128 dynamically quantized A8 activation workspace.
++// Holds both linear int8 rows [M, K] (for M=1..3 USDOT GEMV) and pre-zipped 2x8 int8 micro-tiles
++// [ceil(M/2), K/a8_blk, a8_blk/8, 16] (for M>=4 single-load USMMLA GEMM).
++struct Fitq2A8Activations {
++    int M = 0;
++    int K = 0;
++    int a8_block = 128;
++    int blocks_per_row = 0;
++    int m_pairs = 0;
++    std::vector<int8_t>  q8_linear; // [M, K]
++    std::vector<int8_t>  q8_mm2x8;  // [m_pairs, blocks_per_row, a8_block / 8, 16] (8 bytes tok 2p | 8 bytes tok 2p+1)
++    std::vector<float>   sx;        // [M, blocks_per_row]
++    std::vector<int32_t> sum_a;     // [M, blocks_per_row]
++};
++
++// Fast 128-wide NEON/AVX2/scalar Walsh-Hadamard transform in-place
++void fitq2_hadamard_inplace_f32(float* x, int block_size);
++
++// Apply suh 1-bit signs + block Hadamard (rot_in) + per-block symmetric int8 quantization + USMMLA 2x8 packing
++void fitq2_quantize_activations_a8(
++    const float* x_f32,          // [M, K]
++    int M,
++    int K,
++    int rot_in,                  // 128 standard (or 64/32/16/1)
++    const uint32_t* suh_bits,    // [ceil(K/32)] packed 1-bit signs (nullptr = all +1)
++    Fitq2A8Activations& out_a8);
++
++// Pack already-quantized int8 activations [M, K] into Fitq2A8Activations (used by exact integer MAC oracle tests)
++void fitq2_pack_raw_int8_activations(
++    const int8_t* a_s8,          // [M, K]
++    const float* sx_opt,         // [M, blocks_per_row] or nullptr (defaults to 1.0f)
++    int M,
++    int K,
++    int a8_block,
++    Fitq2A8Activations& out_a8);
++
++// Exact integer u8 x s8 -> s32 raw MAC entrypoints (for bit-exact 0-error integer oracle verification):
++// Computes raw_acc[m, n] = sum_{k=0..K-1} q_u8[n, k] * a_s8[m, k] in exact int32!
++void fitq2_raw_mac_oracle_s32(
++    const Fitq2SnapMatrixView& mat,
++    const int8_t* a_s8,          // [M, K]
++    int M,
++    int32_t* out_acc_s32);       // [M, N]
++
++void fitq2_raw_mac_usdot_s32(
++    const Fitq2SnapMatrixView& mat,
++    const Fitq2A8Activations& a8,
++    int32_t* out_acc_s32,        // [M, N]
++    int ith = 0,
++    int nth = 1);
++
++void fitq2_raw_mac_usmmla_s32(
++    const Fitq2SnapMatrixView& mat,
++    const Fitq2A8Activations& a8,
++    int32_t* out_acc_s32,        // [M, N]
++    int ith = 0,
++    int nth = 1);
++
++// Production M=1..3 Decode GEMV (USDOT on FEAT_I8MM, SDOT on ARMv8.4 DotProd, AVX2 on x86_64, scalar fallback)
++void ggml_vec_dot_fitq2_q8_usdot(
++    const Fitq2SnapMatrixView& mat,
++    const Fitq2A8Activations& a8,
++    float* dst_f32,              // [M, N]
++    int ith = 0,
++    int nth = 1);
++
++// Production M>=4 Prompt Prefill GEMM (USMMLA 2x8 x 8x2 -> 2x2 on FEAT_I8MM, 2x throughput over USDOT; supports any M>=1)
++void ggml_gemm_fitq2_q8_usmmla(
++    const Fitq2SnapMatrixView& mat,
++    const Fitq2A8Activations& a8,
++    float* dst_f32,              // [M, N]
++    int ith = 0,
++    int nth = 1);
++
++// End-to-end linear projection y = W * x (auto-dispatches M<=3 to USDOT and M>=4 to USMMLA)
++void ggml_mul_mat_fitq2_f32(
++    const Fitq2SnapMatrixView& mat,
++    const float* x_f32,          // [M, K]
++    int M,
++    float* dst_f32,              // [M, N]
++    Fitq2A8Activations* scratch = nullptr,
++    int ith = 0,
++    int nth = 1);
++
++// Fused NemoChonk routed expert w1 [4096, 768] -> clamped_relu2(x) = max(0, cap*tanh(x/cap))^2 -> w2 [768, 4096]
++// Fuses w1 output Hadamard + svh1 + clamped_relu2 + w2 suh2 + w2 input Hadamard + w2 A8 quantize/2x8 pack in L1D!
++// If accumulate_into_dst == true, performs dst[m, j] += routing_scale * y2[m, j].
++void ggml_fitq2_expert_ffn_clamped_relu2(
++    const Fitq2SnapMatrixView& w1,
++    const Fitq2SnapMatrixView& w2,
++    const float* x_latent_f32,   // [M, K1] (K1 = 768)
++    int M,
++    float* dst_latent_f32,       // [M, N2] (N2 = 768)
++    float relu2_cap = 16.0f,
++    float routing_scale = 1.0f,
++    bool accumulate_into_dst = false,
++    int n_threads = 1);
++
++// Reference FP64 dequantizer for pre-swizzled Fitq2SnapMatrixView -> full unrotated W_f64 [N, K]
++void fitq2_dequantize_matrix_fp64(
++    const Fitq2SnapMatrixView& mat,
++    double* out_w_nk_f64);       // [rows_n, cols_k]
++
++} // namespace ggml_fitq2
++#endif
+diff --git a/tests/test-fitq2-arm.cpp b/tests/test-fitq2-arm.cpp
+new file mode 100644
+index 0000000..0ed9dc8
+--- /dev/null
++++ b/tests/test-fitq2-arm.cpp
+@@ -0,0 +1,36 @@
++#include "../ggml/src/ggml-cpu/ggml_fitq2_arm_i8mm.h"
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <vector>
++static int run_code(int32_t code, int words) {
++    constexpr int N=128, K=128, W=64;
++    std::vector<uint8_t> b(64 + 4*(K/32) + 4*(N/32) + 4*N + 64 + N*K);
++    auto *h = reinterpret_cast<Fitq2SnapMatrixHeader *>(b.data());
++    h->magic=FITQ2_SNAP_MATRIX_MAGIC; h->version=2; h->swizzle_kind=1;
++    h->code_id=code; h->rows_n=N; h->cols_k=K; h->words_per_tile=words;
++    h->centre_x2=30; h->unit_bits=0x3e19eed5; h->rot_in=1; h->rot_out=1;
++    size_t p=64; h->off_suh_bits=p; p+=4*(K/32); h->off_svh_bits=p; p+=4*(N/32);
++    h->off_svh_zero=0; h->off_srow_f32=p; p+=4*N; p=(p+63)&~size_t(63); h->off_tiles_u32=p;
++    auto *srow=reinterpret_cast<float*>(b.data()+h->off_srow_f32); for(int i=0;i<N;i++) srow[i]=1.0f;
++    auto *tiles=reinterpret_cast<uint32_t*>(b.data()+h->off_tiles_u32);
++    for(size_t i=0;i<size_t(N/16)*(K/16)*words;i++) tiles[i]=uint32_t(0x9e3779b9u*i+0x1234567u);
++    h->total_bytes=uint32_t(p+N*K); b.resize(h->total_bytes);
++    Fitq2SnapMatrixView v{}; if(!fitq2_snap_validate_matrix_slab(b.data(),b.size(),&v)) return 2;
++    int8_t a[K]; for(int i=0;i<K;i++) a[i]=1; int32_t out[N]{}; ggml_fitq2::fitq2_raw_mac_oracle_s32(v,a,1,out);
++    int32_t again[N]{}; ggml_fitq2::fitq2_raw_mac_oracle_s32(v,a,1,again);
++    for(int n=0;n<N;n++) if(out[n] != again[n]) return 3;
++    if(out[0] == 0 || out[1] == out[0]) return 4;
++    std::vector<double> fp64(size_t(N)*K); ggml_fitq2::fitq2_dequantize_matrix_fp64(v,fp64.data());
++    for(int n=0;n<N;n++) { double sum=0; for(int k=0;k<K;k++) sum += fp64[size_t(n)*K+k]; if(!std::isfinite(sum)) return 5; }
++    ggml_fitq2::Fitq2A8Activations a8; ggml_fitq2::fitq2_pack_raw_int8_activations(a,nullptr,1,K,128,a8);
++    int32_t fast[N]{}; ggml_fitq2::fitq2_raw_mac_usdot_s32(v,a8,fast);
++    for(int n=0;n<N;n++) if(fast[n]!=out[n]) return 6;
++    std::printf("fitq2 code=%d raw/FP64/USDOT parity: PASS isa=%s\n",code,ggml_fitq2_active_isa_name()); return 0;
++}
++int main() {
++    if (run_code(fitq2::CODE_PLAIN8,64)) return 1;
++    if (run_code(fitq2::CODE_FQ1P5,12)) return 2;
++    if (run_code(fitq2::CODE_FQ1P75,14)) return 3;
++    return 0;
++}

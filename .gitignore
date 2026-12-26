@@ -1,0 +1,12 @@
+build/
+llama.cpp/
+*.o
+*.so
+*.so.*
+*.a
+*.gguf
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+.env

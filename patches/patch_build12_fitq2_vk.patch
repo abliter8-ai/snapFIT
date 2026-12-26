@@ -1,0 +1,64 @@
+--- a/ggml/src/CMakeLists.txt
++++ b/ggml/src/CMakeLists.txt
+@@ -647,3 +647,7 @@
+         target_compile_definitions(${target} PUBLIC  GGML_SHARED)
+     endforeach()
+ endif()
++
++if(TARGET ggml-cpu)
++    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ggml-cpu/ggml_fitq2_arm_i8mm.cpp PROPERTIES COMPILE_OPTIONS "-fno-schedule-insns")
++endif()
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -215,9 +215,22 @@
+ 
+         if (offload) {
+             auto * dev = model.dev_layer(il);
+-            buft = ggml_backend_dev_buffer_type(dev);
+-
+-            dev_name = ggml_backend_dev_name(dev);
++            if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++                const char * vk_kv = std::getenv("SNAPFIT_VK_KV_ATTN");
++                if (vk_kv && ((vk_kv[0] == '1' && !hparams.is_swa(il) && kv_size >= 4096) || vk_kv[0] == '2')) {
++                    ggml_backend_dev_t vk_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
++                    if (!vk_dev) {
++                        vk_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
++                    }
++                    if (vk_dev) {
++                        dev = vk_dev;
++                    }
++                }
++            }
++            if (dev) {
++                buft = ggml_backend_dev_buffer_type(dev);
++                dev_name = ggml_backend_dev_name(dev);
++            }
+         }
+ 
+         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -503,6 +503,23 @@
+ 
+     if (!hparams.vocab_only) {
+         // GPU backends
++        if (model.devices.empty()) {
++            const char * vk_kv = std::getenv("SNAPFIT_VK_KV_ATTN");
++            if (vk_kv && vk_kv[0] == '1') {
++                ggml_backend_dev_t vk_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
++                if (!vk_dev) {
++                    vk_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
++                }
++                if (vk_dev) {
++                    ggml_backend_t backend = ggml_backend_dev_init(vk_dev, nullptr);
++                    if (backend) {
++                        backends.emplace_back(backend);
++                        LLAMA_LOG_INFO("%s: SNAPFIT_VK_KV_ATTN initialized %s backend for KV/FA offload\n",
++                                __func__, ggml_backend_dev_name(vk_dev));
++                    }
++                }
++            }
++        }
+         for (const auto & dev : model.devices) {
+             ggml_backend_t backend = ggml_backend_dev_init(dev.dev, nullptr);
+             if (backend == nullptr) {
