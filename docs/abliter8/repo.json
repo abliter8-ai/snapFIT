@@ -1,0 +1,341 @@
+{
+  "version": 2,
+  "repo": "abliter8-ai/snapFIT",
+  "revision": "66a098be19850be36eaea374a3c873b68cd2036f",
+  "reviewed_on": "2026-12-26",
+  "title": "snapFIT",
+  "type": "kernel and runtime extension",
+  "description": "Run large AI models on a 32 GB Snapdragon X PC with Linux, using the CPU and NPU together.",
+  "hero": {
+    "display": "snapFIT",
+    "subtitle": "Local AI on a 32 GB mini PC",
+    "platform": "Snapdragon X  /  Linux",
+    "provider_icon": "platform.snapdragon",
+    "platform_icon": "system.ubuntu",
+    "split": [
+      {
+        "name": "NPU",
+        "verb": "Helps read",
+        "caption": "Large prompts in hybrid mode"
+      },
+      {
+        "name": "CPU",
+        "verb": "Writes replies"
+      }
+    ],
+    "alt": "snapFIT on Snapdragon X Linux. In hybrid mode the NPU helps process large prompts and the CPU writes replies."
+  },
+  "purpose": "Run a 95-billion-parameter model on a **32 GB Snapdragon X PC**. snapFIT extends llama.cpp with code that reads compressed model files and shares work between the CPU and the neural processor.",
+  "limitations": "NemoChonk Nano 95B wrote **17 tokens per second** after a short prompt. Give it a fresh 32K-token document and the estimated wait before the first word rises to **10.3 minutes**. That is the cost of reading the prompt, before you see a reply.",
+  "support": [
+    {
+      "system": "Snapdragon X X1-26-100 · Ubuntu 26.04.1 LTS · 32 GB",
+      "status": "Tested by the project",
+      "source": "https://github.com/abliter8-ai/snapFIT/blob/66a098be19850be36eaea374a3c873b68cd2036f/benchmarks/QUALIFICATION_SUMMARY.md#L1-L5"
+    },
+    {
+      "system": "Windows on ARM",
+      "status": "Unsupported",
+      "source": "https://github.com/abliter8-ai/snapFIT/blob/66a098be19850be36eaea374a3c873b68cd2036f/README.md#L72-L79"
+    },
+    {
+      "system": "Other ARM Linux machines",
+      "status": "Untested",
+      "source": "https://github.com/abliter8-ai/snapFIT/blob/66a098be19850be36eaea374a3c873b68cd2036f/README.md#L72-L79"
+    }
+  ],
+  "checks": [
+    {
+      "requires": "Start in a fresh directory on the target Linux machine with Git, CMake 3.24+ and GCC 14+ installed. The project used GCC 15.2. The [build script](https://github.com/abliter8-ai/snapFIT/blob/66a098be19850be36eaea374a3c873b68cd2036f/tools/build_snapfit.sh) patches a local copy of [llama.cpp](https://github.com/ggml-org/llama.cpp/tree/075e6c75d97b12089026c8cfa78256ae3ba183da) and runs the tests without model weights.",
+      "command": "git clone https://github.com/abliter8-ai/snapFIT.git\ncd snapFIT\ngit checkout --detach 66a098be19850be36eaea374a3c873b68cd2036f\nunset LLAMA_DIR BUILD_DIR\nbash tools/build_snapfit.sh",
+      "expected": "A passing run ends with `ALL 16 FITQ2 CODES VERIFIED 100% PASS!` and exits successfully. This confirms the ARM kernels only.",
+      "status": "Source checked. Requires the target CPU to run.",
+      "source": "https://github.com/abliter8-ai/snapFIT/blob/66a098be19850be36eaea374a3c873b68cd2036f/tests/test-fitq2-arm.cpp#L319-L339"
+    }
+  ],
+  "engine": "snapFIT build12-vk",
+  "upstream": "https://github.com/ggml-org/llama.cpp/tree/075e6c75d97b12089026c8cfa78256ae3ba183da",
+  "hardware": {
+    "platform": "Qualcomm Snapdragon X X1-26-100 (Purwa)",
+    "cpu": "8-core Oryon",
+    "npu": "Hexagon v73",
+    "memory_gb": 32,
+    "usable_gib": 30.7,
+    "os": "Ubuntu 26.04.1 LTS",
+    "memory_governor": "memlat"
+  },
+  "protocol": {
+    "status": "Reported by the snapFIT project. Transcribed from the published qualification summary.",
+    "unit": "tokens per second",
+    "streams": 1,
+    "quantisation": "FITQ 2.0",
+    "measures": "Plain and speculative rates are single-stream measurements. Deep prompt rates are separate tests. Cold wait is an estimate based on prompt tokens divided by prefill speed.",
+    "checks": "The winning speculative configurations matched plain greedy decode on all four checks and passed four coherence checks. These tests do not establish tool-use quality.",
+    "limitations": "The published summary does not give a short-prompt token count or a raw log for every measurement. Context limits are configuration-specific."
+  },
+  "charts": {
+    "results": {
+      "type": "bars",
+      "title": "Reply speed",
+      "caption": "Snapdragon X · 32 GB · One conversation · Short prompt",
+      "alt": "Drafting improved reply speed in each of seven tested configurations. Gemma 12B at 3.5 bpw reached 24.34 tokens per second.",
+      "method": "A drafter suggests several tokens at once. The main model checks them before they appear in your reply. Each row compares the same model with drafting on and off. The test used one conversation at a time.",
+      "source": "https://github.com/abliter8-ai/snapFIT/blob/66a098be19850be36eaea374a3c873b68cd2036f/benchmarks/QUALIFICATION_SUMMARY.md#L7-L19",
+      "source_label": "Full measurements and test conditions",
+      "takeaway": "All seven settings matched the reference output on four short checks each. That is a useful sanity check. It tells us little about tool use or long conversations. The report does not specify the short prompt length.",
+      "unit": "tok/s",
+      "places": 2,
+      "better": "higher",
+      "row_title": "Model and compression",
+      "series": [
+        {
+          "key": "spec_decode",
+          "label": "With draft"
+        },
+        {
+          "key": "plain_decode",
+          "label": "Plain"
+        }
+      ],
+      "columns": [
+        {
+          "key": "hint",
+          "label": "Drafter"
+        },
+        {
+          "key": "context",
+          "label": "Tested context"
+        }
+      ],
+      "rows": [
+        {
+          "label": "Gemma-4-12B-it 3.5 bpw",
+          "model": "Gemma-4-12B-it",
+          "nominal_bpw": 3.5,
+          "effective_bpw": 4.37,
+          "size_gb": 7.06,
+          "drafter": "Assistant Q8_0",
+          "draft_n": 3,
+          "plain_decode": 9.58,
+          "plain_prefill": 79.62,
+          "spec_decode": 24.34,
+          "spec_prefill": 77.03,
+          "acceptance_pct": 79.7,
+          "context_k": 36,
+          "deep": {
+            "prompt_k": 32,
+            "prefill": 61.4,
+            "decode": 5.2,
+            "estimated_cold_minutes": 9.1
+          },
+          "caveat": null,
+          "source": "https://github.com/abliter8-ai/snapFIT/blob/66a098be19850be36eaea374a3c873b68cd2036f/benchmarks/QUALIFICATION_SUMMARY.md#L13",
+          "short": "Gemma 12B · 3.5 bpw",
+          "hint": "Assistant Q8_0 · depth 3",
+          "context": "36K"
+        },
+        {
+          "label": "Gemma-4-12B-it 2.5 bpw",
+          "model": "Gemma-4-12B-it",
+          "nominal_bpw": 2.5,
+          "effective_bpw": 3.42,
+          "size_gb": 5.52,
+          "drafter": "Assistant Q8_0",
+          "draft_n": 3,
+          "plain_decode": 11.16,
+          "plain_prefill": 78.04,
+          "spec_decode": 23.13,
+          "spec_prefill": 78.37,
+          "acceptance_pct": 71.4,
+          "context_k": 36,
+          "deep": {
+            "prompt_k": 32,
+            "prefill": 55.5,
+            "decode": 5.4,
+            "estimated_cold_minutes": 10.1
+          },
+          "caveat": null,
+          "source": "https://github.com/abliter8-ai/snapFIT/blob/66a098be19850be36eaea374a3c873b68cd2036f/benchmarks/QUALIFICATION_SUMMARY.md#L14",
+          "short": "Gemma 12B · 2.5 bpw",
+          "hint": "Assistant Q8_0 · depth 3",
+          "context": "36K"
+        },
+        {
+          "label": "Inkling-2-Mini 3.5 bpw",
+          "model": "Inkling-2-Mini",
+          "nominal_bpw": 3.5,
+          "effective_bpw": 3.51,
+          "size_gb": 11.43,
+          "drafter": "DFlash2 Q8_0",
+          "draft_n": 3,
+          "plain_decode": 16.71,
+          "plain_prefill": 53.58,
+          "spec_decode": 20.17,
+          "spec_prefill": 53.24,
+          "acceptance_pct": 57.9,
+          "context_k": 36,
+          "deep": {
+            "prompt_k": 32,
+            "prefill": 54.7,
+            "decode": 3.8,
+            "estimated_cold_minutes": 10
+          },
+          "caveat": null,
+          "source": "https://github.com/abliter8-ai/snapFIT/blob/66a098be19850be36eaea374a3c873b68cd2036f/benchmarks/QUALIFICATION_SUMMARY.md#L15",
+          "short": "Inkling 2 Mini · 3.5 bpw",
+          "hint": "DFlash2 Q8_0 · depth 3",
+          "context": "36K"
+        },
+        {
+          "label": "NemoChonk-Nano-95B 1.90 bpw",
+          "model": "NemoChonk-Nano-95B",
+          "nominal_bpw": 1.9,
+          "effective_bpw": 2.17,
+          "size_gb": 26.69,
+          "drafter": "Native MTP (65K Q4_0 vocab)",
+          "draft_n": 1,
+          "plain_decode": 14.47,
+          "plain_prefill": 57.81,
+          "spec_decode": 17,
+          "spec_prefill": 55.77,
+          "acceptance_pct": 71.1,
+          "context_k": 36,
+          "deep": {
+            "prompt_k": 32,
+            "prefill": 53.1,
+            "decode": 14.2,
+            "estimated_cold_minutes": 10.3
+          },
+          "caveat": "An aggressive quantisation. Test agent tool calls separately.",
+          "source": "https://github.com/abliter8-ai/snapFIT/blob/66a098be19850be36eaea374a3c873b68cd2036f/benchmarks/QUALIFICATION_SUMMARY.md#L16",
+          "short": "NemoChonk 95B · 1.9 bpw",
+          "hint": "Native MTP · depth 1",
+          "context": "36K"
+        },
+        {
+          "label": "Qwen3.8-27B Heretic 2.5 bpw",
+          "model": "Qwen3.8-27B Heretic",
+          "nominal_bpw": 2.5,
+          "effective_bpw": 3.19,
+          "size_gb": 10.9,
+          "drafter": "DFlash2 Q4_K_M",
+          "draft_n": 3,
+          "plain_decode": 5.35,
+          "plain_prefill": 34.75,
+          "spec_decode": 12.08,
+          "spec_prefill": 32.15,
+          "acceptance_pct": 80.3,
+          "context_k": 24,
+          "deep": {
+            "prompt_k": 16,
+            "prefill": 35.4,
+            "decode": 3.6,
+            "estimated_cold_minutes": 7.9
+          },
+          "caveat": "Disable repacking at this context.",
+          "source": "https://github.com/abliter8-ai/snapFIT/blob/66a098be19850be36eaea374a3c873b68cd2036f/benchmarks/QUALIFICATION_SUMMARY.md#L17",
+          "short": "Qwen 27B · 2.5 bpw",
+          "hint": "DFlash2 Q4_K_M · depth 3",
+          "context": "24K"
+        },
+        {
+          "label": "Qwen3.8-27B Heretic 3.5 bpw",
+          "model": "Qwen3.8-27B Heretic",
+          "nominal_bpw": 3.5,
+          "effective_bpw": 4.33,
+          "size_gb": 14.78,
+          "drafter": "DFlash2 Q4_K_M",
+          "draft_n": 3,
+          "plain_decode": 5.06,
+          "plain_prefill": 33.43,
+          "spec_decode": 11.97,
+          "spec_prefill": 31.25,
+          "acceptance_pct": 75,
+          "context_k": 24,
+          "deep": {
+            "prompt_k": 16,
+            "prefill": 34.3,
+            "decode": 3.4,
+            "estimated_cold_minutes": 8.2
+          },
+          "caveat": "Short runs only at 24K. The sustained run used swap. Disable repacking at this context.",
+          "source": "https://github.com/abliter8-ai/snapFIT/blob/66a098be19850be36eaea374a3c873b68cd2036f/benchmarks/QUALIFICATION_SUMMARY.md#L18",
+          "short": "Qwen 27B · 3.5 bpw",
+          "hint": "DFlash2 Q4_K_M · depth 3",
+          "context": "24K (short run)"
+        },
+        {
+          "label": "Gemma-4-31B Heretic 3.0 bpw",
+          "model": "Gemma-4-31B Heretic",
+          "nominal_bpw": 3,
+          "effective_bpw": 3.61,
+          "size_gb": 14.49,
+          "drafter": "Assistant Q4_0",
+          "draft_n": 3,
+          "plain_decode": 4.04,
+          "plain_prefill": 24.71,
+          "spec_decode": 11.17,
+          "spec_prefill": 24.37,
+          "acceptance_pct": 82.6,
+          "context_k": 16,
+          "deep": {
+            "prompt_k": 12,
+            "prefill": 17.4,
+            "decode": 2.6,
+            "estimated_cold_minutes": 12
+          },
+          "caveat": "Disable repacking at this context.",
+          "source": "https://github.com/abliter8-ai/snapFIT/blob/66a098be19850be36eaea374a3c873b68cd2036f/benchmarks/QUALIFICATION_SUMMARY.md#L19",
+          "short": "Gemma 31B · 3 bpw",
+          "hint": "Assistant Q4_0 · depth 3",
+          "context": "16K"
+        }
+      ]
+    }
+  },
+  "wait_example": {
+    "model": "NemoChonk-Nano-95B",
+    "nominal_bpw": 1.9,
+    "estimated_short_s": 1.1,
+    "source": "https://github.com/abliter8-ai/snapFIT/blob/66a098be19850be36eaea374a3c873b68cd2036f/benchmarks/QUALIFICATION_SUMMARY.md#L16"
+  },
+  "runtime": {
+    "min_batch": 16,
+    "npu_work_check": "Check the shutdown summary for a positive RPC count and DSP time after a large prompt.",
+    "memory_warning": "Disable repacking at the reported 16K–24K sizes for these 27B–31B dense configurations. Qwen 3.5 bpw swapped at 24K in a sustained run.",
+    "source": "https://github.com/abliter8-ai/snapFIT/blob/66a098be19850be36eaea374a3c873b68cd2036f/README.md#L138-L147"
+  },
+  "revision_url": "https://github.com/abliter8-ai/snapFIT/tree/66a098be19850be36eaea374a3c873b68cd2036f",
+  "assets_used": [
+    {
+      "id": "brand.wordmark",
+      "label": "abliter8 wordmark",
+      "url": "https://artifacts.abliter8.ai/assets/brand/logo-mark-red.png",
+      "sha256": "dd7c0ec2e9eec30e8b734c358a84d4604dcb39a8a75f5458803ba7743d1265da"
+    },
+    {
+      "id": "brand.bitcount",
+      "label": "Bitcount Grid Single",
+      "url": "https://artifacts.abliter8.ai/assets/fonts/BitcountGridSingle.ttf",
+      "sha256": "34b019141e782d148ae1b71efc6966a27c5af9ad2a5d27f1e3e3de45cfc1b25a"
+    },
+    {
+      "id": "brand.github-sharing-card",
+      "label": "GitHub social template",
+      "url": "https://artifacts.abliter8.ai/a8-github/github-sharing-card.png",
+      "sha256": "723363f90af33cdf1d07322d082a66f4e2595d1f26edc75b935e9084bc351ea3"
+    },
+    {
+      "id": "system.ubuntu",
+      "label": "Ubuntu",
+      "url": "https://get.abliter8.ai/doc-assets/other_icons/ubuntu.png",
+      "sha256": "7fa494fadfd359a183d67fef1eed2875fc4a819d99877b1cc9893a80ec6accea"
+    },
+    {
+      "id": "platform.snapdragon",
+      "label": "Snapdragon",
+      "url": "https://get.abliter8.ai/doc-assets/other_icons/snapdragon.png",
+      "sha256": "e22fe90ad44b13a36e8bf1fc82cefa7b4b74e326799bd1fe53c8fd790915e36f"
+    }
+  ]
+}
