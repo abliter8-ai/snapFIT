@@ -28,3 +28,27 @@ All winning speculative configurations passed exact **4/4 greedy output parity**
    - Lowering the NPU batch floor from `16` to `4` exploded FastRPC call volume from `2,964` to `132,468–151,164`, dropping Gemma-4-12B prefill `80.14 -> 40.96 tok/s`, collapsing decode `24.15 -> 5.71 tok/s`, and breaking greedy parity (`0/4`). Keep `SNAPFIT_NPU_MIN_M=16`.
 3. **Adreno `X1-45` Vulkan long-context KV / FlashAttention offload (`SNAPFIT_VK_KV_ATTN=1`) — Rejected:**
    - Even when restricted strictly to global non-SWA layers (`kv_size >= 4096`), Turnip `26.0.8` ran slower at `4K` on both Gemma-4-12B (`14.93 -> 9.01 tok/s`) and Inkling-2-Mini (`14.37 -> 11.68 tok/s`) and failed with `vk::Device::waitForFences: ErrorDeviceLost` before completing `16K`, while CPU `q8_0` KV passed cleanly through `32K`. Keep `SNAPFIT_VK_KV_ATTN=0`.
+
+## 3. Standard GGUF & GSQ-RCO Baseline Matrix (`snapFIT build12-vk`)
+
+Measured on the identical Snapdragon X Purwa 32 GB hardware (`memlat` active) to benchmark standard `Q4_0`/`Q4_K_M` MoEs, `FyrbyAdditive`'s `LFM3-1.7B` DFlash2 drafter, and `ISTA-DASLab` GSQ-RCO low-bit GGUFs directly against our FITQ 2.0 kernels.
+
+| Model / Quant | Size | Speculative Drafter | 1-Stream Decode (Plain / Spec) | Short Prefill | Deep-Context Needles (Prefill / Decode) | Multi-Stream Aggregate (Per Stream) | Peak RSS (GiB) |
+|---|---:|---|---:|---:|---|---:|---:|
+| **LFM3-1.7B** `QAD Q4_0` | 1.05 GB | **FyrbyAdditive DFlash2** `Q4_0` (`n=3`) | 73.44 / **112.85** (`55.1%` acc; official `102.52` / `47.4%`) | **398.6** | 4K `253.5 / 61.1`, 16K `115.8 / 21.9` *(plain `33.0`)* | — | 3.4 |
+| **LFM2.5-8B-A1B** `Q4_K_M` | 5.16 GB | None (CPU faster than NPU) | **83.74** | **214.9** | 4K `159.3 / 55.1`, 16K `86.5 / 29.5`, **32K `53.5 / 18.5`** | `c=4`: **99.12** (`30.02`) | 12.3 |
+| **LFM2.5-24B-A2B** `QAD Q4_0` | 13.58 GB | None (CPU matches NPU) | **57.05** | **178.8** | 4K `191.4 / 38.5`, 16K `145.6 / 15.0`, **32K `108.7 / 8.9`** | `c=3`: **65.72** (`24.50`) | 25.9 |
+| **Nemotron-3-Nano 30B-A3B** `i1-Q4_0` | 18.06 GB | None (`3x npud`, `+12–15%` pp) | **41.51** | **119.6** | 4K `101.3 / 29.8`, 16K `50.4 / 17.0`, **32K `30.2 / 10.7`** | `c=2`: **38.11** (`21.77`) | 29.5 |
+| **Qwen4-35B-A3B GSQ-RCO** `Q3_K_XXS` | 14.46 GB | Native MTP (`n=3`, `2x npud`) | 21.90 / **24.18** (`65.7%` acc) | **53.0** | 6K `55.5 / 22.9`, **19K `52.4 / 25.8`** *(+24% NPU lift)* | `c=2`: **23.22** (`17.09`) | 17.7 |
+| **Qwen4-35B-A3B GSQ-RCO** `IQ3_XXS` | 15.54 GB | Native MTP (`n=3`, `2x npud`) | **19.77** / 17.97 (`59.5%` acc) | **39.6** | 6K `42.7 / 20.7`, **19K `40.9 / 22.8`** *(+31% NPU lift)* | `c=2`: **18.62** (`11.29`) | 17.6 |
+| **Inkling-2-Mini GSQ-RCO** `Q2_K_XL` | 9.79 GB | DFlash2 `Q8_0` (`n=3`, `1x npud`) | **15.38** / 14.45 (`65.2%` acc) | **25.5** | 4K `25.7 / 8.2`, 16K `24.5 / 5.1` *(32K `23.9 pp`, stopped early)* | — | 14.4 |
+| **NemoChonk-Nano 95B GSQ-RCO** `IQ2_XXS` | 28.14 GB | None (`2x npud`, `1.96×` 4K pp) | **11.74** | **28.9** | 4K `33.6 / 10.2`, 16K `31.7 / 10.2`, **32K `29.2 / 9.9`** | `c=4`: **11.02** (`3.21`) | 27.7 |
+| **Gemma-4 26B-A4B QAT** `Q4_0` | 16.04 GB | MTP `n=3` (`3x npud`, `4.06×` pp) | **5.79** / 5.40 (`79.1%` acc) | **27.2** | Stopped early (`llama-bench -dev none`: `pp128=6.79 / tg32=5.92`) | — | 17.5 |
+
+### Takeaways from Standard GGUF & GSQ-RCO Comparisons
+
+1. **FITQ 2.0 ARMv8.6 I8MM kernels decisively beat unrepacked `Q2_K`/`IQ` GGUFs on Snapdragon:**
+   - **Inkling-2-Mini:** FITQ 2.0 `3.5bpw` (`20.17 tok/s` decode, `63.8 tok/s` 16K prefill) beats `Q2_K_XL` (`15.38 tok/s` decode, `24.5 tok/s` 16K prefill) by **1.31× decode and 2.60× prefill**.
+   - **NemoChonk-Nano-95B:** FITQ 2.0 `1.90bpw` (`17.00 tok/s` MTP / `14.47` plain, `53.1 tok/s` 32K prefill, `22.61` `c=4` agg) beats `IQ2_XXS` (`11.74 tok/s` plain, `29.2 tok/s` 32K prefill, `11.02` `c=4` agg) by **1.45× single-stream, 1.82× 32K prefill, and 2.05× multi-stream**.
+2. **`FyrbyAdditive/LFM3-1.7B-MTP-head-dflash2` (`Q4_0`, `n=3`)** outperforms the official `LiquidAI/LFM3-1.7B-DFlash2` drafter by **+10.1%** (`112.85` vs `102.52 tok/s`, `55.1%` vs `47.4%` acceptance, 8/8 exact greedy parity across 8 languages and coding/maths/JSON). Keep `n=3` on ARM CPU (`n=5` hits a batch-alignment cliff at `72.28 tok/s`) and disable speculation past ~8–12K context.
+3. **Next engine roadmap:** Adding ARMv8.6 `I8MM` repacking for `Q2_K`/`IQ` types, async two-half NPU prefill overlap, native `IQ` hot-expert NPU offload, and an adaptive draft controller closes the remaining gap on `Qwen4-35B-A3B` and `IQ` GSQ-RCO models.
