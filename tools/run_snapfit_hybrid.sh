@@ -8,14 +8,50 @@ set -uo pipefail
 NPROC="${SNAPFIT_NPU_PROCS:-4}"
 export SNAPFIT_NPU_MAX_MB="${SNAPFIT_NPU_MAX_MB:-900,2050,2050,2050}"
 NPU_MAX_MB_LIST="${NPUD_MAX_MB:-950,2150,2150,2150}"
-export SNAPFIT_NPU_IO_MB="${SNAPFIT_NPU_IO_MB:-128}"
+export SNAPFIT_NPU_IO_MB="${SNAPFIT_NPU_IO_MB:-256}"
 
 RUN_DIR="${SNAPFIT_NPU_RUN_DIR:-/tmp/snapfit_npu_run}"
 LOG_DIR="${SNAPFIT_NPU_LOG_DIR:-$RUN_DIR/logs}"
-NPUD_BIN="${SNAPFIT_NPUD_BIN:-npud}"
-NPU_LIB="${SNAPFIT_NPU_LIB:-/usr/lib/dsp/cdsp}"
-FASTRPC_LIB="${SNAPFIT_FASTRPC_LIB:-/usr/lib/aarch64-linux-gnu}"
 BIN_DIR="${SNAPFIT_BIN_DIR:-$(pwd)/build/bin}"
+
+if [[ -n "${SNAPFIT_NPU_LIB:-}" ]]; then
+  NPU_LIB="${SNAPFIT_NPU_LIB}"
+else
+  NPU_LIB="/usr/lib/dsp/cdsp"
+  for _cand in \
+    "${BIN_DIR}" \
+    "${HOME}/inference/q9b-handoff/npu-iq/lib" \
+    "/usr/lib/dsp/cdsp"; do
+    if compgen -G "${_cand}/libggml-htp-*.so*" >/dev/null 2>&1 || compgen -G "${_cand}/libggml-hexagon.so*" >/dev/null 2>&1; then
+      NPU_LIB="${_cand}"
+      break
+    fi
+  done
+fi
+
+if [[ -n "${SNAPFIT_FASTRPC_LIB:-}" ]]; then
+  FASTRPC_LIB="${SNAPFIT_FASTRPC_LIB}"
+else
+  FASTRPC_LIB="/usr/lib/aarch64-linux-gnu"
+  for _cand in \
+    "${BIN_DIR}" \
+    "${HOME}/inference/qwen4-lane/fastrpc" \
+    "${HOME}/inference/ip549/fastrpc-lane" \
+    "${HOME}/inference/fastrpc-runtime/lib" \
+    "/usr/lib/aarch64-linux-gnu"; do
+    if compgen -G "${_cand}/libcdsprpc.so*" >/dev/null 2>&1; then
+      FASTRPC_LIB="${_cand}"
+      break
+    fi
+  done
+fi
+if [ -n "${SNAPFIT_NPUD_BIN:-}" ]; then
+    NPUD_BIN="$SNAPFIT_NPUD_BIN"
+elif [ -x "$BIN_DIR/npud" ]; then
+    NPUD_BIN="$BIN_DIR/npud"
+else
+    NPUD_BIN="npud"
+fi
 
 if [ "$#" -lt 1 ]; then
     echo "Usage: $0 <command...>" >&2
@@ -74,7 +110,7 @@ cleanup() {
     rm -f "$RUN_DIR"/npud.*.sock
     sleep 2
     local unacc_after_kb="$UNACC_BEFORE_KB"
-    for _ in $(seq 1 6); do
+    for _ in $(seq 1 16); do
         unacc_after_kb="$(read_unacc_kb)"
         if [ $((unacc_after_kb - UNACC_BEFORE_KB)) -lt 32768 ]; then
             break
@@ -116,7 +152,7 @@ if [ "$NPROC" -gt 0 ]; then
             [ "$cap_idx" -ge "${#CAP_ARR[@]}" ] && cap_idx=$((${#CAP_ARR[@]} - 1))
             cap_mb="${CAP_ARR[$cap_idx]}"
             (
-                export LD_LIBRARY_PATH="${FASTRPC_LIB}:${NPU_LIB}"
+                export LD_LIBRARY_PATH="${FASTRPC_LIB}:${NPU_LIB}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
                 export ADSP_LIBRARY_PATH="${NPU_LIB};/usr/lib/dsp/cdsp"
                 export DSPQUEUE_QUEUE_MONITOR="async:1"
                 export GGML_HEXAGON_POWER_MODE="${GGML_HEXAGON_POWER_MODE:-sustained_high_performance}"

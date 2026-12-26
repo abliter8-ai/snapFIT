@@ -109,7 +109,7 @@ static int verify_code(const CodeSpec& cs) {
         return 1;
     }
 
-    const int ms[] = {1, 2, 3, 4, 6, 8};
+    const int ms[] = {1, 2, 3, 4, 5, 6, 8};
     for (int M : ms) {
         std::vector<int8_t> a(static_cast<size_t>(M) * K);
         for (int m = 0; m < M; ++m) {
@@ -162,7 +162,7 @@ static int verify_code(const CodeSpec& cs) {
     std::vector<double> w_fp64(static_cast<size_t>(N) * K);
     ggml_fitq2::fitq2_dequantize_matrix_fp64(vr, w_fp64.data());
 
-    for (int M : {1, 2, 3, 4, 8}) {
+    for (int M : {1, 2, 3, 4, 5, 6, 8}) {
         std::vector<float> x_f32(static_cast<size_t>(M) * K);
         for (size_t i = 0; i < x_f32.size(); ++i) {
             x_f32[i] = 0.01f * static_cast<float>(static_cast<int>(i % 73) - 36);
@@ -217,7 +217,7 @@ static int verify_code(const CodeSpec& cs) {
         const size_t bpt = (cs.repack_kind == 8) ? 256 : (cs.repack_kind == 6 ? 192 : 160);
         std::vector<uint8_t> rp_buf(static_cast<size_t>(N / 16) * static_cast<size_t>(K / 16) * bpt);
         if (!ggml_fitq2::snapfit_repack_pack_view(v1, cs.repack_kind, rp_buf.data(), 4)) return 8;
-        for (int M : {1, 2, 3, 4}) {
+        for (int M : {1, 2, 3, 4, 5, 6, 8}) {
             std::vector<float> x_f32(static_cast<size_t>(M) * K);
             for (size_t i = 0; i < x_f32.size(); ++i) x_f32[i] = 0.02f * static_cast<float>((i % 31) - 15);
             ggml_fitq2::Fitq2A8Activations a8;
@@ -241,7 +241,7 @@ static int verify_code(const CodeSpec& cs) {
         }
     }
 
-    std::printf("PASS %-7s (code=%5d w=%2d): raw M=1,2,3,4,6,8 == oracle | FP64 + rot_128 + dead_row + repack PASS\n",
+    std::printf("PASS %-7s (code=%5d w=%2d): raw M=1..8 == oracle | FP64 + rot_128 + dead_row + repack M=1..8 PASS\n",
                 cs.name, cs.code_id, cs.words);
     return 0;
 }
@@ -274,11 +274,13 @@ static double bench_8thr(int nt_total, int rot_out, int warmup, int iters, Fn&& 
 
 static void run_bench() {
     constexpr int N = 4096, K = 4096;
-    const int ms[] = {1, 2, 3, 4};
-    std::printf("\n=== 4096x4096 8-thread Oryon FITQ2 Native vs Repack Micro-Benchmark (ms/matmul, GB/s) ===\n");
-    std::printf("%-7s %7s | %15s | %15s | %15s | %15s\n",
-                "code", "nat_MiB", "M=1 nat / rp", "M=2 nat / rp", "M=3 nat / rp", "M=4 nat / rp");
-    std::printf("-----------------------------------------------------------------------------------------------\n");
+    const int ms[] = {1, 2, 3, 4, 5, 6, 8};
+    constexpr int n_m = 7;
+    std::printf("\n=== 4096x4096 8-thread Oryon FITQ2 Native vs Repack Micro-Benchmark (ms/matmul) ===\n");
+    std::printf("%-7s %7s | %13s | %13s | %13s | %13s | %13s | %13s | %13s\n",
+                "code", "nat_MiB", "M=1 nat/rp", "M=2 nat/rp", "M=3 nat/rp", "M=4 nat/rp",
+                "M=5 nat/rp", "M=6 nat/rp", "M=8 nat/rp");
+    std::printf("---------------------------------------------------------------------------------------------------------------------------------\n");
 
     for (const auto& cs : kAllCodes) {
         if (cs.code_id == fitq2::CODE_FQ0P5 || cs.code_id == fitq2::CODE_FQ0P75 || cs.code_id == fitq2::CODE_FQ1) continue;
@@ -294,8 +296,8 @@ static void run_bench() {
             ggml_fitq2::snapfit_repack_pack_view(v, cs.repack_kind, rp_buf.data(), 8);
         }
 
-        double nat_ms[4]{}, rp_ms[4]{};
-        for (int mi = 0; mi < 4; ++mi) {
+        double nat_ms[n_m]{}, rp_ms[n_m]{};
+        for (int mi = 0; mi < n_m; ++mi) {
             const int M = ms[mi];
             std::vector<float> x(static_cast<size_t>(M) * K, 0.1f);
             std::vector<float> y(static_cast<size_t>(M) * N, 0.0f);
@@ -312,9 +314,10 @@ static void run_bench() {
                 });
             }
         }
-        std::printf("%-7s %6.2fM | %5.3f / %5.3f ms | %5.3f / %5.3f ms | %5.3f / %5.3f ms | %5.3f / %5.3f ms\n",
+        std::printf("%-7s %6.2fM | %5.3f / %5.3f | %5.3f / %5.3f | %5.3f / %5.3f | %5.3f / %5.3f | %5.3f / %5.3f | %5.3f / %5.3f | %5.3f / %5.3f\n",
                     cs.name, nat_mb,
-                    nat_ms[0], rp_ms[0], nat_ms[1], rp_ms[1], nat_ms[2], rp_ms[2], nat_ms[3], rp_ms[3]);
+                    nat_ms[0], rp_ms[0], nat_ms[1], rp_ms[1], nat_ms[2], rp_ms[2],
+                    nat_ms[3], rp_ms[3], nat_ms[4], rp_ms[4], nat_ms[5], rp_ms[5], nat_ms[6], rp_ms[6]);
     }
 }
 

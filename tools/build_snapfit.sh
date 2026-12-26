@@ -26,6 +26,8 @@ cp "$ROOT_DIR/kernels/ggml_fitq2_arm_i8mm.h" \
    "$ROOT_DIR/kernels/snapfit_repack.cpp" \
    "$ROOT_DIR/kernels/snapfit_npu.h" \
    "$ROOT_DIR/kernels/snapfit_npu.cpp" \
+   "$ROOT_DIR/kernels/snapfit_profile.h" \
+   "$ROOT_DIR/kernels/snapfit_profile.cpp" \
    "$LLAMA_DIR/ggml/src/ggml-cpu/"
 
 if git -C "$LLAMA_DIR" apply --check "$ROOT_DIR/patches/snapfit-build12-llama-cpp.patch" 2>/dev/null; then
@@ -60,4 +62,18 @@ c++ -O3 -DNDEBUG $ARCH_FLAGS -fno-schedule-insns \
 
 echo "[snapFIT] Running kernel parity test..."
 "$BUILD_DIR/bin/test-fitq2-arm"
+
+if [ -n "${SNAPFIT_HEXAGON_DIR:-}" ] && [ -f "$SNAPFIT_HEXAGON_DIR/include/ggml.h" ]; then
+    echo "[snapFIT] Building NPU coprocessor (npud) against $SNAPFIT_HEXAGON_DIR..."
+    COPROC_BUILD_DIR="${COPROC_BUILD_DIR:-${BUILD_DIR}-coprocessor}"
+    cmake -S "$ROOT_DIR/coprocessor" -B "$COPROC_BUILD_DIR" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DSNAPFIT_HEXAGON_DIR="$SNAPFIT_HEXAGON_DIR"
+    cmake --build "$COPROC_BUILD_DIR" --target npud -j "$JOBS"
+    install -m 0755 "$COPROC_BUILD_DIR/npud" "$BUILD_DIR/bin/npud"
+    echo "[snapFIT] Coprocessor built: $BUILD_DIR/bin/npud"
+else
+    echo "[snapFIT] SNAPFIT_HEXAGON_DIR unset; skipping coprocessor npud build."
+fi
+
 echo "[snapFIT] Build complete: $BUILD_DIR/bin/llama-server"

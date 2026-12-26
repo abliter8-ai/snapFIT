@@ -8,6 +8,7 @@
 #include "ggml_fitq2_arm_i8mm.h"
 #include "snapfit_repack.h"
 #include "snapfit_npu.h"
+#include "snapfit_profile.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1909,6 +1910,164 @@ void kernel_usmmla_m4_arm_i8mm(
 }
 
 template <typename Dec, bool RawMacOnly>
+FITQ2_NOINLINE FITQ2_TARGET_I8MM
+void kernel_usmmla_m8_arm_i8mm(
+    const Fitq2SnapMatrixView& mat,
+    const ggml_fitq2::Fitq2A8Activations& a8,
+    float* dst_f32,
+    int32_t* dst_raw_s32,
+    int nt_begin,
+    int nt_end) {
+
+    const int M = a8.M; // 5..8
+    const int N = mat.rows_n;
+    const int K = mat.cols_k;
+    const int kt_total = K / 16;
+    const int tiles_per_blk = a8.a8_block / 16;
+    const int n_blk = a8.blocks_per_row;
+    const int m_pairs = a8.m_pairs; // 3 (M=5,6) or 4 (M=7,8)
+    const int W = Dec::WORDS;
+    const int32_t c2 = mat.centre_x2;
+    const size_t mp_stride = static_cast<size_t>(K) * 2u;
+    const size_t blk_stride = static_cast<size_t>(a8.a8_block) * 2u;
+
+    const uint32x4_t vk0 = vld1q_u32(kFitqK0Mul);
+    const uint32x4_t vk1 = vld1q_u32(kFitqK1Mul);
+    const uint8x16_t v0f = vdupq_n_u8(0x0Fu);
+    const float32x4_t vhu = vdupq_n_f32(0.5f * mat.unit);
+    const int nt_total = N / 16;
+
+    for (int nt = nt_begin; nt < nt_end; ++nt) {
+        const uint32_t* nt_tiles = mat.tiles_u32 + static_cast<size_t>(nt) * kt_total * W;
+        const bool is_last_nt = (nt + 1 == nt_total);
+
+        // Two 8-row halves (o = 0 -> rows 0..7, o = 1 -> rows 8..15) keep 16 (or 12) USMMLA
+        // accumulators live in registers across tiles_per_blk, avoiding both the 2 KiB w_zipped
+        // stack round-trip and per-kb dst_f32 read-modify-writes.
+        for (int o = 0; o < 2; ++o) {
+            alignas(16) float facc[8][8];
+            alignas(16) int32_t raw_tot[8][8];
+            if constexpr (RawMacOnly) {
+                fitq2_zero_bytes(raw_tot, sizeof(raw_tot));
+            } else {
+                fitq2_zero_bytes(facc, sizeof(facc));
+            }
+
+            for (int kb = 0; kb < n_blk; ++kb) {
+                int32x4_t acc[4][4];
+                for (int p = 0; p < 4; ++p) {
+                    for (int rpl = 0; rpl < 4; ++rpl) {
+                        acc[p][rpl] = vdupq_n_s32(0);
+                    }
+                }
+
+                const int kt_base = kb * tiles_per_blk;
+                const int8_t* act0 = a8.q8_mm2x8.data() + 0 * mp_stride + static_cast<size_t>(kb) * blk_stride;
+                const int8_t* act1 = a8.q8_mm2x8.data() + 1 * mp_stride + static_cast<size_t>(kb) * blk_stride;
+                const int8_t* act2 = a8.q8_mm2x8.data() + 2 * mp_stride + static_cast<size_t>(kb) * blk_stride;
+                const int8_t* act3 = (m_pairs == 4)
+                    ? (a8.q8_mm2x8.data() + 3 * mp_stride + static_cast<size_t>(kb) * blk_stride)
+                    : act0;
+
+                auto accum_sub = [&](int sub, auto check_last_ic) __attribute__((always_inline)) {
+                    constexpr bool kCheckLast = decltype(check_last_ic)::value;
+                    const int kt = kt_base + sub;
+                    const uint32_t* tw = nt_tiles + static_cast<size_t>(kt) * W;
+                    if (o == 0) prefetch_fitq2_tile<Dec>(tw, kt, kt_total, W);
+                    const int8x16_t vb0_h0 = vld1q_s8(act0 + (2 * sub + 0) * 16);
+                    const int8x16_t vb0_h1 = vld1q_s8(act0 + (2 * sub + 1) * 16);
+                    const int8x16_t vb1_h0 = vld1q_s8(act1 + (2 * sub + 0) * 16);
+                    const int8x16_t vb1_h1 = vld1q_s8(act1 + (2 * sub + 1) * 16);
+                    const int8x16_t vb2_h0 = vld1q_s8(act2 + (2 * sub + 0) * 16);
+                    const int8x16_t vb2_h1 = vld1q_s8(act2 + (2 * sub + 1) * 16);
+                    const int8x16_t vb3_h0 = (m_pairs == 4) ? vld1q_s8(act3 + (2 * sub + 0) * 16) : vdupq_n_s8(0);
+                    const int8x16_t vb3_h1 = (m_pairs == 4) ? vld1q_s8(act3 + (2 * sub + 1) * 16) : vdupq_n_s8(0);
+                    decode_tile_pairs_neon<Dec, kCheckLast>(tw, vk0, vk1, v0f, [&](auto RP_ic, uint8x16_t r0, uint8x16_t r1) __attribute__((always_inline)) {
+                        constexpr int RP = static_cast<int>(RP_ic);
+                        if ((o == 0 && RP < 4) || (o == 1 && RP >= 4)) {
+                            const int rpl = RP & 3;
+                            const uint64x2_t vq0   = vreinterpretq_u64_u8(r0);
+                            const uint64x2_t vq1   = vreinterpretq_u64_u8(r1);
+                            const uint8x16_t va_h0 = vreinterpretq_u8_u64(vzip1q_u64(vq0, vq1));
+                            const uint8x16_t va_h1 = vreinterpretq_u8_u64(vzip2q_u64(vq0, vq1));
+                            acc[0][rpl] = vusmmlaq_s32(acc[0][rpl], va_h0, vb0_h0);
+                            acc[0][rpl] = vusmmlaq_s32(acc[0][rpl], va_h1, vb0_h1);
+                            acc[1][rpl] = vusmmlaq_s32(acc[1][rpl], va_h0, vb1_h0);
+                            acc[1][rpl] = vusmmlaq_s32(acc[1][rpl], va_h1, vb1_h1);
+                            acc[2][rpl] = vusmmlaq_s32(acc[2][rpl], va_h0, vb2_h0);
+                            acc[2][rpl] = vusmmlaq_s32(acc[2][rpl], va_h1, vb2_h1);
+                            if (m_pairs == 4) {
+                                acc[3][rpl] = vusmmlaq_s32(acc[3][rpl], va_h0, vb3_h0);
+                                acc[3][rpl] = vusmmlaq_s32(acc[3][rpl], va_h1, vb3_h1);
+                            }
+                        }
+                    });
+                };
+
+                if constexpr (kNeedsTailGuard<Dec>) {
+                    const int hot_subs = (is_last_nt && kb + 1 == n_blk) ? (tiles_per_blk - 1) : tiles_per_blk;
+                    for (int sub = 0; sub < hot_subs; ++sub) {
+                        accum_sub(sub, std::false_type{});
+                    }
+                    if (__builtin_expect(hot_subs < tiles_per_blk, 0)) {
+                        accum_sub(tiles_per_blk - 1, std::true_type{});
+                    }
+                } else {
+                    (void)is_last_nt;
+                    for (int sub = 0; sub < tiles_per_blk; ++sub) {
+                        accum_sub(sub, std::false_type{});
+                    }
+                }
+
+                for (int ql = 0; ql < 2; ++ql) {
+                    for (int p = 0; p < m_pairs; ++p) {
+                        const int ma = 2 * p + 0;
+                        const int mb = 2 * p + 1;
+                        const int32x4_t va = vuzp1q_s32(acc[p][2 * ql + 0], acc[p][2 * ql + 1]);
+                        if constexpr (RawMacOnly) {
+                            vst1q_s32(raw_tot[ma] + 4 * ql, vaddq_s32(vld1q_s32(raw_tot[ma] + 4 * ql), va));
+                            if (mb < M) {
+                                const int32x4_t vb = vuzp2q_s32(acc[p][2 * ql + 0], acc[p][2 * ql + 1]);
+                                vst1q_s32(raw_tot[mb] + 4 * ql, vaddq_s32(vld1q_s32(raw_tot[mb] + 4 * ql), vb));
+                            }
+                        } else {
+                            const int32x4_t vba = vdupq_n_s32(c2 * a8.sum_a[static_cast<size_t>(ma) * n_blk + kb]);
+                            const float32x4_t sxa = vdupq_n_f32(a8.sx[static_cast<size_t>(ma) * n_blk + kb]);
+                            const int32x4_t da = vsubq_s32(vshlq_n_s32(va, 1), vba);
+                            vst1q_f32(facc[ma] + 4 * ql, vfmaq_f32(vld1q_f32(facc[ma] + 4 * ql), vcvtq_f32_s32(da), sxa));
+                            if (mb < M) {
+                                const int32x4_t vb = vuzp2q_s32(acc[p][2 * ql + 0], acc[p][2 * ql + 1]);
+                                const int32x4_t vbb = vdupq_n_s32(c2 * a8.sum_a[static_cast<size_t>(mb) * n_blk + kb]);
+                                const float32x4_t sxb = vdupq_n_f32(a8.sx[static_cast<size_t>(mb) * n_blk + kb]);
+                                const int32x4_t db = vsubq_s32(vshlq_n_s32(vb, 1), vbb);
+                                vst1q_f32(facc[mb] + 4 * ql, vfmaq_f32(vld1q_f32(facc[mb] + 4 * ql), vcvtq_f32_s32(db), sxb));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if constexpr (RawMacOnly) {
+                for (int m = 0; m < M; ++m) {
+                    int32_t* out_row = dst_raw_s32 + static_cast<size_t>(m) * N + nt * 16 + o * 8;
+                    vst1q_s32(out_row + 0, vld1q_s32(raw_tot[m] + 0));
+                    vst1q_s32(out_row + 4, vld1q_s32(raw_tot[m] + 4));
+                }
+            } else {
+                const float* srow_ptr = mat.srow_f32 + nt * 16 + o * 8;
+                const float32x4_t sa = vmulq_f32(vhu, vld1q_f32(srow_ptr + 0));
+                const float32x4_t sb = vmulq_f32(vhu, vld1q_f32(srow_ptr + 4));
+                for (int m = 0; m < M; ++m) {
+                    float* out_row = dst_f32 + static_cast<size_t>(m) * N + nt * 16 + o * 8;
+                    vst1q_f32(out_row + 0, vmulq_f32(vld1q_f32(facc[m] + 0), sa));
+                    vst1q_f32(out_row + 4, vmulq_f32(vld1q_f32(facc[m] + 4), sb));
+                }
+            }
+        }
+    }
+}
+
+template <typename Dec, bool RawMacOnly>
 FITQ2_TARGET_I8MM
 void kernel_usmmla_arm_i8mm(
     const Fitq2SnapMatrixView& mat,
@@ -1925,6 +2084,10 @@ void kernel_usmmla_arm_i8mm(
     }
     if (M == 3 || M == 4) {
         kernel_usmmla_m4_arm_i8mm<Dec, RawMacOnly>(mat, a8, dst_f32, dst_raw_s32, nt_begin, nt_end);
+        return;
+    }
+    if (M >= 5 && M <= 8) {
+        kernel_usmmla_m8_arm_i8mm<Dec, RawMacOnly>(mat, a8, dst_f32, dst_raw_s32, nt_begin, nt_end);
         return;
     }
 
@@ -3340,6 +3503,7 @@ bool ggml_fitq2_compute_custom(const struct ggml_compute_params * params, struct
     if (!params || !dst) return false;
     const ggml_tensor * w = dst->src[0], * x = dst->src[1];
     if (!w || !x || x->type != GGML_TYPE_F32) return false;
+    const bool prof0 = (params->ith == 0 && snapfit_profile_enabled());
     thread_local ggml_fitq2::Fitq2A8Activations tl_a8;
     if (dst->op == GGML_OP_MUL_MAT) {
         if (w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 ||
@@ -3362,13 +3526,20 @@ bool ggml_fitq2_compute_custom(const struct ggml_compute_params * params, struct
         if (reorder_24x3 && (N % 72) != 0) return false;
 
         if (M <= 8 && !reorder_24x3 && y_stride == size_t(N)) {
+            const uint64_t tp0 = prof0 ? snapfit_profile_now_ns() : 0;
             ggml_fitq2::fitq2_prepare_activations_a8(M, K, view.rot_in, tl_a8, M >= 2);
             ggml_fitq2::fitq2_quantize_activations_a8_rows(
                 x_ptr, x_stride, M, K, view.rot_in, view.suh_bits, tl_a8, 0, M, M >= 2);
+            const uint64_t tk0 = prof0 ? snapfit_profile_now_ns() : 0;
+            if (prof0) snapfit_profile_fitq2_pack(x_ptr, M, K, view.rot_in, view.suh_bits, tk0 - tp0);
             if (M == 1) {
                 ggml_fitq2::ggml_vec_dot_fitq2_q8_usdot(view, tl_a8, dst_ptr, params->ith, params->nth);
             } else {
                 ggml_fitq2::ggml_gemm_fitq2_q8_usmmla(view, tl_a8, dst_ptr, params->ith, params->nth);
+            }
+            if (prof0) {
+                snapfit_profile_fitq2_kernel(M, false, snapfit_profile_now_ns() - tk0);
+                snapfit_profile_set_node_tag(SF_PROF_TAG_FITQ2_DENSE);
             }
             return true;
         }
@@ -3379,6 +3550,7 @@ bool ggml_fitq2_compute_custom(const struct ggml_compute_params * params, struct
         static std::vector<float> g_reorder_y;
         thread_local std::vector<float> tl_reorder_y;
 
+        const uint64_t tp0 = prof0 ? snapfit_profile_now_ns() : 0;
         if (M > 8) {
             if (params->ith == 0) {
                 ggml_fitq2::fitq2_prepare_activations_a8(M, K, view.rot_in, g_dense_a8, build_mm2x8);
@@ -3404,6 +3576,8 @@ bool ggml_fitq2_compute_custom(const struct ggml_compute_params * params, struct
                 tl_reorder_y.resize(size_t(M) * size_t(N));
             }
         }
+        const uint64_t tk0 = prof0 ? snapfit_profile_now_ns() : 0;
+        if (prof0) snapfit_profile_fitq2_pack(x_ptr, M, K, view.rot_in, view.suh_bits, tk0 - tp0);
 
         const ggml_fitq2::Fitq2A8Activations & a8_ref = (M > 8) ? g_dense_a8 : tl_a8;
         const int nt_total = N / 16;
@@ -3422,6 +3596,7 @@ bool ggml_fitq2_compute_custom(const struct ggml_compute_params * params, struct
                     ggml_fitq2::ggml_gemm_fitq2_q8_usmmla_range(view, a8_ref, dst_ptr, nt_begin, nt_end);
                 }
             }
+            if (prof0) snapfit_profile_fitq2_kernel(M, false, snapfit_profile_now_ns() - tk0);
         } else {
             float * tmp_y = (M > 8) ? g_reorder_y.data() : tl_reorder_y.data();
             if (nt_begin < nt_end) {
@@ -3430,6 +3605,8 @@ bool ggml_fitq2_compute_custom(const struct ggml_compute_params * params, struct
                 } else {
                     ggml_fitq2::ggml_gemm_fitq2_q8_usmmla_range(view, a8_ref, tmp_y, nt_begin, nt_end);
                 }
+                const uint64_t tr0 = prof0 ? snapfit_profile_now_ns() : 0;
+                if (prof0) snapfit_profile_fitq2_kernel(M, false, tr0 - tk0);
                 const int r_begin = nt_begin * 16;
                 const int r_end   = nt_end * 16;
                 if (reorder_24x3) {
@@ -3452,11 +3629,13 @@ bool ggml_fitq2_compute_custom(const struct ggml_compute_params * params, struct
                             copy_floats * sizeof(float));
                     }
                 }
+                if (prof0) snapfit_profile_fitq2_kernel(M, true, snapfit_profile_now_ns() - tr0);
             }
         }
         if (M > 8 && params->nth > 1) {
             ggml_barrier(params->threadpool);
         }
+        if (prof0) snapfit_profile_set_node_tag(SF_PROF_TAG_FITQ2_DENSE);
         return true;
     }
     if (dst->op != GGML_OP_MUL_MAT_ID || w->ne[2] < 1 || w->ne[3] != 1 ||
@@ -3474,8 +3653,8 @@ bool ggml_fitq2_compute_custom(const struct ggml_compute_params * params, struct
     const uint32_t * offsets = reinterpret_cast<const uint32_t *>(base + 12);
     const size_t table_end = 16 + size_t(gh->count + 1) * sizeof(uint32_t);
     if (table_end > 4096 || offsets[0] != 4096 || offsets[gh->count] > ggml_nbytes(w)) return false;
-    if (snapfit_npu_try_mul_mat_id(params, dst)) return true;
 
+    if (prof0) snapfit_profile_set_node_tag(SF_PROF_TAG_FITQ2_EXP);
     thread_local std::vector<float> tl_x, tl_y;
     thread_local std::vector<int32_t> tl_counts, tl_offsets, tl_fill, tl_active;
     thread_local std::vector<uint32_t> tl_jobs;
@@ -3516,9 +3695,13 @@ bool ggml_fitq2_compute_custom(const struct ggml_compute_params * params, struct
                     }
                     const Fitq2SnapMatrixView & view = views[ie];
                     const uint8_t * xp_bytes = static_cast<const uint8_t *>(x->data) + (ie % x->ne[1]) * x->nb[1];
+                    const uint64_t tp0 = prof0 ? snapfit_profile_now_ns() : 0;
                     ggml_fitq2::fitq2_quantize_activations_a8(
                         reinterpret_cast<const float *>(xp_bytes), 1, view.cols_k, view.rot_in, view.suh_bits, tl_a8, false);
+                    const uint64_t tk0 = prof0 ? snapfit_profile_now_ns() : 0;
+                    if (prof0) snapfit_profile_fitq2_pack(xp_bytes, 1, view.cols_k, view.rot_in, view.suh_bits, tk0 - tp0);
                     ggml_fitq2::ggml_vec_dot_fitq2_q8_usdot_range(view, tl_a8, y, int(lg0 * 8), int(lg1 * 8));
+                    if (prof0) snapfit_profile_fitq2_kernel(1, false, snapfit_profile_now_ns() - tk0);
                 }
             }
             return true;
@@ -3526,121 +3709,267 @@ bool ggml_fitq2_compute_custom(const struct ggml_compute_params * params, struct
     }
 
     const int64_t jobs = n_tok * n_ids;
-    tl_counts.assign(gh->count, 0);
-    uint32_t valid_jobs = 0;
-    for (int64_t job = 0; job < jobs; ++job) {
-        const int64_t it = job / n_ids, ie = job % n_ids;
-        const int32_t eid = *reinterpret_cast<const int32_t *>(static_cast<const uint8_t *>(ids->data) + ie * ids->nb[0] + it * ids->nb[1]);
-        if (eid < 0 || uint32_t(eid) >= gh->count) {
-            if ((job % params->nth) == params->ith) {
+    const int K = int(w->ne[0]), N = int(w->ne[1]);
+
+    // Deduplicate MoE expert routing setup on ith==0 when nth > 1, and balance uneven
+    // expert sizes via atomic active-expert work stealing when tile splitting is not used.
+    static std::vector<int32_t> s_counts, s_offsets, s_fill, s_active;
+    static std::vector<uint32_t> s_jobs;
+    static Fitq2SnapMatrixView s_views[32];
+    static bool s_split_ok = false;
+    static bool s_valid_ok = true;
+    static std::atomic<size_t> s_next_ai{0};
+
+    std::vector<int32_t> * p_counts = &tl_counts;
+    std::vector<int32_t> * p_offsets = &tl_offsets;
+    std::vector<int32_t> * p_active = &tl_active;
+    std::vector<uint32_t> * p_jobs = &tl_jobs;
+    Fitq2SnapMatrixView local_views[32];
+    Fitq2SnapMatrixView * p_views = local_views;
+    bool split_ok = false;
+
+    if (params->nth > 1) {
+        if (params->ith == 0) {
+            s_counts.assign(gh->count, 0);
+            uint32_t valid_jobs = 0;
+            for (int64_t job = 0; job < jobs; ++job) {
+                const int64_t it = job / n_ids, ie = job % n_ids;
+                const int32_t eid = *reinterpret_cast<const int32_t *>(static_cast<const uint8_t *>(ids->data) + ie * ids->nb[0] + it * ids->nb[1]);
+                if (eid < 0 || uint32_t(eid) >= gh->count) {
+                    float * y = reinterpret_cast<float *>(static_cast<uint8_t *>(dst->data) + ie * dst->nb[1] + it * dst->nb[2]);
+                    std::memset(y, 0, size_t(dst->ne[0]) * sizeof(float));
+                } else {
+                    s_counts[uint32_t(eid)] += 1;
+                    valid_jobs += 1;
+                }
+            }
+            s_active.clear();
+            for (uint32_t e = 0; e < gh->count; ++e) {
+                if (s_counts[e] > 0) s_active.push_back(int32_t(e));
+            }
+            std::sort(s_active.begin(), s_active.end(), [&](int32_t a, int32_t b) {
+                const int32_t ca = s_counts[uint32_t(a)], cb = s_counts[uint32_t(b)];
+                return (ca != cb) ? (ca > cb) : (a < b);
+            });
+            s_offsets.resize(gh->count);
+            s_fill.resize(gh->count);
+            int32_t prefix = 0;
+            for (int32_t eid : s_active) {
+                s_offsets[uint32_t(eid)] = prefix;
+                s_fill[uint32_t(eid)] = prefix;
+                prefix += s_counts[uint32_t(eid)];
+            }
+            s_jobs.resize(valid_jobs);
+            for (int64_t job = 0; job < jobs; ++job) {
+                const int64_t it = job / n_ids, ie = job % n_ids;
+                const int32_t eid = *reinterpret_cast<const int32_t *>(static_cast<const uint8_t *>(ids->data) + ie * ids->nb[0] + it * ids->nb[1]);
+                if (eid >= 0 && uint32_t(eid) < gh->count) {
+                    s_jobs[size_t(s_fill[uint32_t(eid)]++)] = uint32_t(job);
+                }
+            }
+            s_valid_ok = true;
+            s_split_ok = (!s_active.empty() && s_active.size() < 32 && (N % 128) == 0);
+            if (s_split_ok) {
+                for (size_t ai = 0; ai < s_active.size(); ++ai) {
+                    const uint32_t eid = uint32_t(s_active[ai]);
+                    if ((offsets[eid] & 4095u) || offsets[eid + 1] <= offsets[eid] || offsets[eid + 1] > ggml_nbytes(w)) {
+                        s_valid_ok = false;
+                        break;
+                    }
+                    const uint8_t * slab = base + offsets[eid];
+                    const size_t slab_bytes = offsets[eid + 1] - offsets[eid];
+                    if (!fitq2_snap_validate_matrix_slab(slab, slab_bytes, &s_views[ai]) ||
+                        s_views[ai].cols_k != K || s_views[ai].rows_n != N) {
+                        s_valid_ok = false;
+                        break;
+                    }
+                    const int rot = std::max(1, s_views[ai].rot_out);
+                    if (rot > 128 || (128 % rot) != 0) s_split_ok = false;
+                }
+            }
+            s_next_ai.store(0, std::memory_order_relaxed);
+        }
+        ggml_barrier(params->threadpool);
+        if (!s_valid_ok) return false;
+        p_counts = &s_counts;
+        p_offsets = &s_offsets;
+        p_active = &s_active;
+        p_jobs = &s_jobs;
+        p_views = s_views;
+        split_ok = s_split_ok;
+    } else {
+        tl_counts.assign(gh->count, 0);
+        uint32_t valid_jobs = 0;
+        for (int64_t job = 0; job < jobs; ++job) {
+            const int64_t it = job / n_ids, ie = job % n_ids;
+            const int32_t eid = *reinterpret_cast<const int32_t *>(static_cast<const uint8_t *>(ids->data) + ie * ids->nb[0] + it * ids->nb[1]);
+            if (eid < 0 || uint32_t(eid) >= gh->count) {
                 float * y = reinterpret_cast<float *>(static_cast<uint8_t *>(dst->data) + ie * dst->nb[1] + it * dst->nb[2]);
                 std::memset(y, 0, size_t(dst->ne[0]) * sizeof(float));
+            } else {
+                tl_counts[uint32_t(eid)] += 1;
+                valid_jobs += 1;
             }
-        } else {
-            tl_counts[uint32_t(eid)] += 1;
-            valid_jobs += 1;
         }
-    }
-    tl_active.clear();
-    for (uint32_t e = 0; e < gh->count; ++e) {
-        if (tl_counts[e] > 0) tl_active.push_back(int32_t(e));
-    }
-    std::sort(tl_active.begin(), tl_active.end(), [&](int32_t a, int32_t b) {
-        const int32_t ca = tl_counts[uint32_t(a)], cb = tl_counts[uint32_t(b)];
-        return (ca != cb) ? (ca > cb) : (a < b);
-    });
-    tl_offsets.resize(gh->count);
-    tl_fill.resize(gh->count);
-    int32_t prefix = 0;
-    for (int32_t eid : tl_active) {
-        tl_offsets[uint32_t(eid)] = prefix;
-        tl_fill[uint32_t(eid)] = prefix;
-        prefix += tl_counts[uint32_t(eid)];
-    }
-    tl_jobs.resize(valid_jobs);
-    for (int64_t job = 0; job < jobs; ++job) {
-        const int64_t it = job / n_ids, ie = job % n_ids;
-        const int32_t eid = *reinterpret_cast<const int32_t *>(static_cast<const uint8_t *>(ids->data) + ie * ids->nb[0] + it * ids->nb[1]);
-        if (eid >= 0 && uint32_t(eid) < gh->count) {
-            tl_jobs[size_t(tl_fill[uint32_t(eid)]++)] = uint32_t(job);
+        tl_active.clear();
+        for (uint32_t e = 0; e < gh->count; ++e) {
+            if (tl_counts[e] > 0) tl_active.push_back(int32_t(e));
+        }
+        std::sort(tl_active.begin(), tl_active.end(), [&](int32_t a, int32_t b) {
+            const int32_t ca = tl_counts[uint32_t(a)], cb = tl_counts[uint32_t(b)];
+            return (ca != cb) ? (ca > cb) : (a < b);
+        });
+        tl_offsets.resize(gh->count);
+        tl_fill.resize(gh->count);
+        int32_t prefix = 0;
+        for (int32_t eid : tl_active) {
+            tl_offsets[uint32_t(eid)] = prefix;
+            tl_fill[uint32_t(eid)] = prefix;
+            prefix += tl_counts[uint32_t(eid)];
+        }
+        tl_jobs.resize(valid_jobs);
+        for (int64_t job = 0; job < jobs; ++job) {
+            const int64_t it = job / n_ids, ie = job % n_ids;
+            const int32_t eid = *reinterpret_cast<const int32_t *>(static_cast<const uint8_t *>(ids->data) + ie * ids->nb[0] + it * ids->nb[1]);
+            if (eid >= 0 && uint32_t(eid) < gh->count) {
+                tl_jobs[size_t(tl_fill[uint32_t(eid)]++)] = uint32_t(job);
+            }
+        }
+        split_ok = (!tl_active.empty() && tl_active.size() < 32 && (N % 128) == 0);
+        if (split_ok) {
+            for (size_t ai = 0; ai < tl_active.size(); ++ai) {
+                const uint32_t eid = uint32_t(tl_active[ai]);
+                if ((offsets[eid] & 4095u) || offsets[eid + 1] <= offsets[eid] || offsets[eid + 1] > ggml_nbytes(w)) return false;
+                const uint8_t * slab = base + offsets[eid];
+                const size_t slab_bytes = offsets[eid + 1] - offsets[eid];
+                if (!fitq2_snap_validate_matrix_slab(slab, slab_bytes, &local_views[ai]) ||
+                    local_views[ai].cols_k != K || local_views[ai].rows_n != N) return false;
+                const int rot = std::max(1, local_views[ai].rot_out);
+                if (rot > 128 || (128 % rot) != 0) split_ok = false;
+            }
         }
     }
 
-    const int K = int(w->ne[0]), N = int(w->ne[1]);
-    if (!tl_active.empty() && tl_active.size() < 32 && (N % 128) == 0) {
-        Fitq2SnapMatrixView views[32];
-        bool split_ok = true;
-        for (size_t ai = 0; ai < tl_active.size(); ++ai) {
-            const uint32_t eid = uint32_t(tl_active[ai]);
-            if ((offsets[eid] & 4095u) || offsets[eid + 1] <= offsets[eid] || offsets[eid + 1] > ggml_nbytes(w)) return false;
-            const uint8_t * slab = base + offsets[eid];
-            const size_t slab_bytes = offsets[eid + 1] - offsets[eid];
-            if (!fitq2_snap_validate_matrix_slab(slab, slab_bytes, &views[ai]) ||
-                views[ai].cols_k != K || views[ai].rows_n != N) return false;
-            const int rot = std::max(1, views[ai].rot_out);
-            if (rot > 128 || (128 % rot) != 0) split_ok = false;
-        }
-        if (split_ok) {
-            const int64_t n_groups = N / 128;
-            const int64_t total_groups = int64_t(tl_active.size()) * n_groups;
-            const int64_t g0 = (int64_t(params->ith) * total_groups) / params->nth;
-            const int64_t g1 = (int64_t(params->ith + 1) * total_groups) / params->nth;
-            if (g0 < g1) {
-                const int64_t ae_begin = g0 / n_groups;
-                const int64_t ae_end = (g1 - 1) / n_groups;
-                for (int64_t ae = ae_begin; ae <= ae_end; ++ae) {
-                    const int64_t lg0 = (ae == ae_begin) ? (g0 % n_groups) : 0;
-                    const int64_t lg1 = (ae == ae_end) ? (((g1 - 1) % n_groups) + 1) : n_groups;
-                    const uint32_t eid = uint32_t(tl_active[size_t(ae)]);
-                    const int M_e = tl_counts[eid];
-                    const int32_t base_pos = tl_offsets[eid];
-                    const Fitq2SnapMatrixView & view = views[size_t(ae)];
-                    if (M_e == 1) {
-                        const int64_t job = tl_jobs[size_t(base_pos)];
+    const auto & g_counts = *p_counts;
+    const auto & g_offsets = *p_offsets;
+    const auto & g_active = *p_active;
+    const auto & g_jobs = *p_jobs;
+
+    if (split_ok) {
+        const int64_t n_groups = N / 128;
+        const int64_t total_groups = int64_t(g_active.size()) * n_groups;
+        const int64_t g0 = (int64_t(params->ith) * total_groups) / params->nth;
+        const int64_t g1 = (int64_t(params->ith + 1) * total_groups) / params->nth;
+        if (g0 < g1) {
+            const int64_t ae_begin = g0 / n_groups;
+            const int64_t ae_end = (g1 - 1) / n_groups;
+            for (int64_t ae = ae_begin; ae <= ae_end; ++ae) {
+                const int64_t lg0 = (ae == ae_begin) ? (g0 % n_groups) : 0;
+                const int64_t lg1 = (ae == ae_end) ? (((g1 - 1) % n_groups) + 1) : n_groups;
+                const uint32_t eid = uint32_t(g_active[size_t(ae)]);
+                const int M_e = g_counts[eid];
+                const int32_t base_pos = g_offsets[eid];
+                const Fitq2SnapMatrixView & view = p_views[size_t(ae)];
+                if (M_e == 1) {
+                    const int64_t job = g_jobs[size_t(base_pos)];
+                    const int64_t it = job / n_ids, ie = job % n_ids;
+                    const uint8_t * xp_bytes = static_cast<const uint8_t *>(x->data) + (ie % x->ne[1]) * x->nb[1] + it * x->nb[2];
+                    float * y = reinterpret_cast<float *>(static_cast<uint8_t *>(dst->data) + ie * dst->nb[1] + it * dst->nb[2]);
+                    const uint64_t tp0 = prof0 ? snapfit_profile_now_ns() : 0;
+                    ggml_fitq2::fitq2_quantize_activations_a8(
+                        reinterpret_cast<const float *>(xp_bytes), 1, view.cols_k, view.rot_in, view.suh_bits, tl_a8, false);
+                    const uint64_t tk0 = prof0 ? snapfit_profile_now_ns() : 0;
+                    if (prof0) snapfit_profile_fitq2_pack(xp_bytes, 1, view.cols_k, view.rot_in, view.suh_bits, tk0 - tp0);
+                    ggml_fitq2::ggml_vec_dot_fitq2_q8_usdot_range(view, tl_a8, y, int(lg0 * 8), int(lg1 * 8));
+                    if (prof0) snapfit_profile_fitq2_kernel(1, false, snapfit_profile_now_ns() - tk0);
+                } else {
+                    tl_x.resize(size_t(M_e) * size_t(K));
+                    tl_y.resize(size_t(M_e) * size_t(N));
+                    for (int m = 0; m < M_e; ++m) {
+                        const int64_t job = g_jobs[size_t(base_pos + m)];
                         const int64_t it = job / n_ids, ie = job % n_ids;
                         const uint8_t * xp_bytes = static_cast<const uint8_t *>(x->data) + (ie % x->ne[1]) * x->nb[1] + it * x->nb[2];
+                        std::memcpy(tl_x.data() + size_t(m) * size_t(K), xp_bytes, size_t(K) * sizeof(float));
+                    }
+                    const uint64_t tp0 = prof0 ? snapfit_profile_now_ns() : 0;
+                    ggml_fitq2::fitq2_quantize_activations_a8(
+                        tl_x.data(), M_e, view.cols_k, view.rot_in, view.suh_bits, tl_a8, true);
+                    const uint64_t tk0 = prof0 ? snapfit_profile_now_ns() : 0;
+                    if (prof0) snapfit_profile_fitq2_pack(tl_x.data(), M_e, view.cols_k, view.rot_in, view.suh_bits, tk0 - tp0);
+                    ggml_fitq2::ggml_gemm_fitq2_q8_usmmla_range(view, tl_a8, tl_y.data(), int(lg0 * 8), int(lg1 * 8));
+                    if (prof0) snapfit_profile_fitq2_kernel(M_e, false, snapfit_profile_now_ns() - tk0);
+                    const size_t row_off = size_t(lg0) * 128u;
+                    const size_t copy_floats = size_t(lg1 - lg0) * 128u;
+                    for (int m = 0; m < M_e; ++m) {
+                        const int64_t job = g_jobs[size_t(base_pos + m)];
+                        const int64_t it = job / n_ids, ie = job % n_ids;
                         float * y = reinterpret_cast<float *>(static_cast<uint8_t *>(dst->data) + ie * dst->nb[1] + it * dst->nb[2]);
-                        ggml_fitq2::fitq2_quantize_activations_a8(
-                            reinterpret_cast<const float *>(xp_bytes), 1, view.cols_k, view.rot_in, view.suh_bits, tl_a8, false);
-                        ggml_fitq2::ggml_vec_dot_fitq2_q8_usdot_range(view, tl_a8, y, int(lg0 * 8), int(lg1 * 8));
-                    } else {
-                        tl_x.resize(size_t(M_e) * size_t(K));
-                        tl_y.resize(size_t(M_e) * size_t(N));
-                        for (int m = 0; m < M_e; ++m) {
-                            const int64_t job = tl_jobs[size_t(base_pos + m)];
-                            const int64_t it = job / n_ids, ie = job % n_ids;
-                            const uint8_t * xp_bytes = static_cast<const uint8_t *>(x->data) + (ie % x->ne[1]) * x->nb[1] + it * x->nb[2];
-                            std::memcpy(tl_x.data() + size_t(m) * size_t(K), xp_bytes, size_t(K) * sizeof(float));
-                        }
-                        ggml_fitq2::fitq2_quantize_activations_a8(
-                            tl_x.data(), M_e, view.cols_k, view.rot_in, view.suh_bits, tl_a8, true);
-                        ggml_fitq2::ggml_gemm_fitq2_q8_usmmla_range(view, tl_a8, tl_y.data(), int(lg0 * 8), int(lg1 * 8));
-                        const size_t row_off = size_t(lg0) * 128u;
-                        const size_t copy_floats = size_t(lg1 - lg0) * 128u;
-                        for (int m = 0; m < M_e; ++m) {
-                            const int64_t job = tl_jobs[size_t(base_pos + m)];
-                            const int64_t it = job / n_ids, ie = job % n_ids;
-                            float * y = reinterpret_cast<float *>(static_cast<uint8_t *>(dst->data) + ie * dst->nb[1] + it * dst->nb[2]);
-                            std::memcpy(y + row_off, tl_y.data() + size_t(m) * size_t(N) + row_off, copy_floats * sizeof(float));
-                        }
+                        std::memcpy(y + row_off, tl_y.data() + size_t(m) * size_t(N) + row_off, copy_floats * sizeof(float));
                     }
                 }
             }
-            return true;
         }
+        return true;
     }
 
-    for (size_t ai = size_t(params->ith); ai < tl_active.size(); ai += size_t(params->nth)) {
-        const uint32_t eid = uint32_t(tl_active[ai]);
-        const int M_e = tl_counts[eid];
+    auto next_ai = [&]() -> size_t {
+        if (params->nth > 1) return s_next_ai.fetch_add(1, std::memory_order_relaxed);
+        static thread_local size_t tl_ai = 0;
+        return tl_ai++;
+    };
+    if (params->nth == 1) {
+        for (size_t ai = 0; ai < g_active.size(); ++ai) {
+            const uint32_t eid = uint32_t(g_active[ai]);
+            const int M_e = g_counts[eid];
+            if ((offsets[eid] & 4095u) || offsets[eid + 1] <= offsets[eid] || offsets[eid + 1] > ggml_nbytes(w)) return false;
+            const uint8_t * slab = base + offsets[eid];
+            const size_t slab_bytes = offsets[eid + 1] - offsets[eid];
+            Fitq2SnapMatrixView view{};
+            if (!fitq2_snap_validate_matrix_slab(slab, slab_bytes, &view) || view.cols_k != K || view.rows_n != N) return false;
+            const int32_t base_pos = g_offsets[eid];
+            if (M_e == 1) {
+                const int64_t job = g_jobs[size_t(base_pos)];
+                const int64_t it = job / n_ids, ie = job % n_ids;
+                const uint8_t * xp_bytes = static_cast<const uint8_t *>(x->data) + (ie % x->ne[1]) * x->nb[1] + it * x->nb[2];
+                float * y = reinterpret_cast<float *>(static_cast<uint8_t *>(dst->data) + ie * dst->nb[1] + it * dst->nb[2]);
+                ggml_fitq2::fitq2_quantize_activations_a8(
+                    reinterpret_cast<const float *>(xp_bytes), 1, view.cols_k, view.rot_in, view.suh_bits, tl_a8, false);
+                ggml_fitq2::ggml_vec_dot_fitq2_q8_usdot(view, tl_a8, y, 0, 1);
+                continue;
+            }
+            tl_x.resize(size_t(M_e) * size_t(K));
+            tl_y.resize(size_t(M_e) * size_t(N));
+            for (int m = 0; m < M_e; ++m) {
+                const int64_t job = g_jobs[size_t(base_pos + m)];
+                const int64_t it = job / n_ids, ie = job % n_ids;
+                const uint8_t * xp_bytes = static_cast<const uint8_t *>(x->data) + (ie % x->ne[1]) * x->nb[1] + it * x->nb[2];
+                std::memcpy(tl_x.data() + size_t(m) * size_t(K), xp_bytes, size_t(K) * sizeof(float));
+            }
+            ggml_fitq2::ggml_mul_mat_fitq2_f32(view, tl_x.data(), M_e, tl_y.data(), &tl_a8, 0, 1);
+            for (int m = 0; m < M_e; ++m) {
+                const int64_t job = g_jobs[size_t(base_pos + m)];
+                const int64_t it = job / n_ids, ie = job % n_ids;
+                float * y = reinterpret_cast<float *>(static_cast<uint8_t *>(dst->data) + ie * dst->nb[1] + it * dst->nb[2]);
+                std::memcpy(y, tl_y.data() + size_t(m) * size_t(N), size_t(N) * sizeof(float));
+            }
+        }
+        return true;
+    }
+
+    (void)next_ai;
+    for (size_t ai = s_next_ai.fetch_add(1, std::memory_order_relaxed);
+         ai < g_active.size();
+         ai = s_next_ai.fetch_add(1, std::memory_order_relaxed)) {
+        const uint32_t eid = uint32_t(g_active[ai]);
+        const int M_e = g_counts[eid];
         if ((offsets[eid] & 4095u) || offsets[eid + 1] <= offsets[eid] || offsets[eid + 1] > ggml_nbytes(w)) return false;
         const uint8_t * slab = base + offsets[eid];
         const size_t slab_bytes = offsets[eid + 1] - offsets[eid];
         Fitq2SnapMatrixView view{};
         if (!fitq2_snap_validate_matrix_slab(slab, slab_bytes, &view) || view.cols_k != K || view.rows_n != N) return false;
-        const int32_t base_pos = tl_offsets[eid];
+        const int32_t base_pos = g_offsets[eid];
         if (M_e == 1) {
-            const int64_t job = tl_jobs[size_t(base_pos)];
+            const int64_t job = g_jobs[size_t(base_pos)];
             const int64_t it = job / n_ids, ie = job % n_ids;
             const uint8_t * xp_bytes = static_cast<const uint8_t *>(x->data) + (ie % x->ne[1]) * x->nb[1] + it * x->nb[2];
             float * y = reinterpret_cast<float *>(static_cast<uint8_t *>(dst->data) + ie * dst->nb[1] + it * dst->nb[2]);
@@ -3652,14 +3981,14 @@ bool ggml_fitq2_compute_custom(const struct ggml_compute_params * params, struct
         tl_x.resize(size_t(M_e) * size_t(K));
         tl_y.resize(size_t(M_e) * size_t(N));
         for (int m = 0; m < M_e; ++m) {
-            const int64_t job = tl_jobs[size_t(base_pos + m)];
+            const int64_t job = g_jobs[size_t(base_pos + m)];
             const int64_t it = job / n_ids, ie = job % n_ids;
             const uint8_t * xp_bytes = static_cast<const uint8_t *>(x->data) + (ie % x->ne[1]) * x->nb[1] + it * x->nb[2];
             std::memcpy(tl_x.data() + size_t(m) * size_t(K), xp_bytes, size_t(K) * sizeof(float));
         }
         ggml_fitq2::ggml_mul_mat_fitq2_f32(view, tl_x.data(), M_e, tl_y.data(), &tl_a8, 0, 1);
         for (int m = 0; m < M_e; ++m) {
-            const int64_t job = tl_jobs[size_t(base_pos + m)];
+            const int64_t job = g_jobs[size_t(base_pos + m)];
             const int64_t it = job / n_ids, ie = job % n_ids;
             float * y = reinterpret_cast<float *>(static_cast<uint8_t *>(dst->data) + ie * dst->nb[1] + it * dst->nb[2]);
             std::memcpy(y, tl_y.data() + size_t(m) * size_t(N), size_t(N) * sizeof(float));

@@ -1,0 +1,334 @@
+diff --git a/src/dspqueue/dspqueue_cpu.c b/src/dspqueue/dspqueue_cpu.c
+index 9a13401..e098e1d 100644
+--- a/src/dspqueue/dspqueue_cpu.c
++++ b/src/dspqueue/dspqueue_cpu.c
+@@ -1,3 +1,4 @@
++#define _GNU_SOURCE
+ // Copyright (c) 2024, Qualcomm Innovation Center, Inc. All rights reserved.
+ // SPDX-License-Identifier: BSD-3-Clause
+ 
+@@ -38,6 +39,10 @@
+ #include <stdatomic.h>
+ #include <stdlib.h>
+ #include <unistd.h>
++#include <sched.h>
++#include <stdio.h>
++#include <string.h>
++#include <time.h>
+ 
+ struct dspqueue {
+   unsigned id;
+@@ -164,6 +169,180 @@ static void *dspqueue_packet_callback_thread(void *arg);
+ static int dspqueue_notif_callback(void *context, int domain, int session,
+                                    remote_rpc_status_flags_t status);
+ 
++// IP-540: asynchronous queue_monitor pump (see apply_qm_async.py).
++#define QM_MAX_THREADS 8
++#define QM_RING 256
++static pthread_mutex_t qm_mutex = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t qm_cond = PTHREAD_COND_INITIALIZER;
++static pthread_cond_t qm_idle_cond = PTHREAD_COND_INITIALIZER;
++static struct { remote_handle64 h; uint64_t qid; } qm_ring[QM_RING];
++static unsigned qm_head = 0, qm_tail = 0;
++static int qm_inflight = 0;
++static int qm_threads = -1; // -1 not read yet, 0 synchronous, >0 helper threads
++static __thread int qm_is_pump = 0; // this thread makes the queue_monitor calls
++static __thread int qm_is_user = 0; // this thread has written to a queue
++static remote_handle64 qm_handles[8]; // the dspqueue handles: calls on them are part of the queue protocol
++static int qm_n_handles = 0;
++enum { QM_SITE_QUEUE_CLOSE, QM_SITE_MUNMAP, QM_SITE_HANDLE_CLOSE, QM_SITE_MMAP, QM_SITE_INVOKE, QM_SITES };
++static unsigned long qm_calls[QM_SITES], qm_waits[QM_SITES];
++
++static void *qm_pump_thread(void *arg) {
++  (void)arg;
++  qm_is_pump = 1;
++  pthread_mutex_lock(&qm_mutex);
++  for (;;) {
++    while (qm_head == qm_tail) {
++      pthread_cond_wait(&qm_cond, &qm_mutex);
++    }
++    remote_handle64 h = qm_ring[qm_tail % QM_RING].h;
++    uint64_t qid = qm_ring[qm_tail % QM_RING].qid;
++    qm_tail++;
++    qm_inflight++;
++    pthread_mutex_unlock(&qm_mutex);
++    int32_t num_read = 0;
++    (void)dspqueue_rpc_queue_monitor(h, qid, &num_read);
++    pthread_mutex_lock(&qm_mutex);
++    qm_inflight--;
++    if (qm_inflight == 0 && qm_head == qm_tail) {
++      pthread_cond_broadcast(&qm_idle_cond);
++    }
++  }
++  return NULL;
++}
++
++static int qm_async(void) {
++  int n;
++  pthread_mutex_lock(&qm_mutex);
++  if (qm_threads < 0) {
++    const char *e = getenv("DSPQUEUE_QUEUE_MONITOR");
++    qm_threads = 0;
++    if (e && strncmp(e, "async", 5) == 0) {
++      int want = (e[5] == ':') ? atoi(e + 6) : 2;
++      if (want < 1) want = 1;
++      if (want > QM_MAX_THREADS) want = QM_MAX_THREADS;
++      for (int i = 0; i < want; i++) {
++        pthread_t t;
++        if (pthread_create(&t, NULL, qm_pump_thread, NULL) == 0) {
++          pthread_detach(t);
++          qm_threads++;
++        }
++      }
++    }
++  }
++  n = qm_threads;
++  pthread_mutex_unlock(&qm_mutex);
++  return n > 0;
++}
++
++static void qm_submit(remote_handle64 h, uint64_t qid) {
++  int known = 0;
++  qm_is_user = 1;
++  pthread_mutex_lock(&qm_mutex);
++  for (int i = 0; i < qm_n_handles; i++) {
++    known |= qm_handles[i] == h;
++  }
++  if (!known && qm_n_handles < 8) {
++    qm_handles[qm_n_handles++] = h;
++  }
++  if (qm_head - qm_tail < QM_RING) {
++    qm_ring[qm_head % QM_RING].h = h;
++    qm_ring[qm_head % QM_RING].qid = qid;
++    qm_head++;
++  }
++  pthread_cond_signal(&qm_cond);
++  pthread_mutex_unlock(&qm_mutex);
++}
++
++// Waits until no queue_monitor call is queued or in flight.
++static int qm_trace = -1; // DSPQUEUE_QM_STATS: 1 counters at exit, 2 also one line per call (first 400)
++static void qm_drain_info(int site, long a, long b, int wait) {
++  static const char *const names[QM_SITES] = {"queue close", "munmap", "handle close", "mmap", "other invoke"};
++  if (qm_is_pump) {
++    return;
++  }
++  pthread_mutex_lock(&qm_mutex);
++  if (qm_trace < 0) {
++    const char *e = getenv("DSPQUEUE_QM_STATS");
++    qm_trace = e ? atoi(e) : 0;
++  }
++  if (qm_threads > 0) {
++    qm_calls[site]++;
++    if (qm_inflight > 0 || qm_head != qm_tail) {
++      qm_waits[site]++;
++    }
++    if (qm_trace >= 2 && qm_calls[site] <= 400) {
++      struct timespec ts;
++      clock_gettime(CLOCK_MONOTONIC, &ts);
++      fprintf(stderr, "qm-async: %ld.%03ld %s a=%ld b=%ld in flight %d queued %u user %d\n", (long)ts.tv_sec, ts.tv_nsec / 1000000,
++              names[site], a, b, qm_inflight, qm_head - qm_tail, qm_is_user);
++    }
++    while (wait && (qm_inflight > 0 || qm_head != qm_tail)) {
++      pthread_cond_wait(&qm_idle_cond, &qm_mutex);
++    }
++  }
++  pthread_mutex_unlock(&qm_mutex);
++}
++
++static void qm_drain(int site) { qm_drain_info(site, 0, 0, 1); }
++
++// The same wait for the other files of the library.
++void dspqueue_qm_drain_munmap(int fd, size_t length) { qm_drain_info(QM_SITE_MUNMAP, fd, (long)length, 1); }
++void dspqueue_qm_drain_handle_close(void) { qm_drain(QM_SITE_HANDLE_CLOSE); }
++void dspqueue_qm_drain_mmap(int fd, size_t length) { qm_drain_info(QM_SITE_MMAP, fd, (long)length, qm_is_user); }
++// A call on a handle that is not a dspqueue handle, from a thread that has written to a queue.
++void dspqueue_qm_drain_invoke(remote_handle64 h, uint32_t sc) {
++  if (qm_is_pump || !qm_is_user) {
++    return;
++  }
++  pthread_mutex_lock(&qm_mutex);
++  for (int i = 0; i < qm_n_handles; i++) {
++    if (qm_handles[i] == h) {
++      pthread_mutex_unlock(&qm_mutex);
++      return;
++    }
++  }
++  pthread_mutex_unlock(&qm_mutex);
++  qm_drain_info(QM_SITE_INVOKE, (long)sc, 0, 1);
++}
++
++static int qm_exiting = 0;
++static void qm_stats(void);
++
++// At process exit no thread may be inside an interruptible FastRPC call (see apply_qm_async.py).
++__attribute__((destructor)) static void qm_quiesce(void) {
++  int joined = 0, failed = 0;
++  qm_drain(QM_SITE_QUEUE_CLOSE);
++  qm_exiting = 1;
++  for (int d = 0; d < NUM_DOMAINS_EXTEND; d++) {
++    struct dspqueue_domain_queues *dq = queues->domain_queues[d];
++    if (dq && !dq->have_dspsignal) {
++      struct timespec ts;
++      void *ret;
++      clock_gettime(CLOCK_REALTIME, &ts);
++      ts.tv_sec += 3;
++      const int rc = dspqueue_rpc_cancel_wait_signal(dq->dsp_handle);
++      const int rj = rc == 0 ? pthread_timedjoin_np(dq->receive_signal_thread, &ret, &ts) : -1;
++      if (rc == 0 && rj == 0) {
++        joined++;
++      } else {
++        failed++;
++        fprintf(stderr, "libcdsprpc: exit: domain %d: cancel 0x%x, join %d\n", d, (unsigned)rc, rj);
++      }
++    }
++  }
++  if (joined || failed) {
++    fprintf(stderr, "libcdsprpc: exit: signal-wait threads joined %d, not joined %d\n", joined, failed);
++  }
++  qm_stats();
++}
++
++static void qm_stats(void) {
++  if (qm_threads > 0 && getenv("DSPQUEUE_QM_STATS")) {
++    fprintf(stderr, "qm-async: calls/waited: queue close %lu/%lu, munmap %lu/%lu, handle close %lu/%lu, mmap %lu/%lu, other invoke %lu/%lu\n",
++            qm_calls[0], qm_waits[0], qm_calls[1], qm_waits[1], qm_calls[2], qm_waits[2], qm_calls[3], qm_waits[3], qm_calls[4], qm_waits[4]);
++  }
++}
++
+ // Initialize process static queue structure. This should realistically never
+ // fail.
+ static void init_process_queues_once(void) {
+@@ -815,6 +994,8 @@ AEEResult dspqueue_close(dspqueue_t queue) {
+     // Recursively call 'dspqueue_close' on each individual queue
+     return dspqueue_multidomain_close(q, true);
+   }
++  qm_drain(QM_SITE_QUEUE_CLOSE);
++  qm_stats();
+ 
+   VERIFYC(IS_VALID_EFFECTIVE_DOMAIN_ID(q->domain), AEE_EINVALIDDOMAIN);
+   pthread_mutex_lock(&queues->mutex);
+@@ -1556,7 +1737,9 @@ AEEResult dspqueue_write_noblock(dspqueue_t queue, uint32_t flags,
+ 
+   // Queue Monitor firmware (glymur CDSP.HT.3.3) creates no DSP-side consumer
+   // thread; the host drives packet processing through queue_monitor.
+-  if (getenv("DSPQUEUE_QUEUE_MONITOR")) {
++  if (getenv("DSPQUEUE_QUEUE_MONITOR") && qm_async()) {
++    qm_submit(dq->dsp_handle, q->dsp_id);
++  } else if (getenv("DSPQUEUE_QUEUE_MONITOR")) {
+     int32_t num_read = 0;
+     AEEResult mErr = dspqueue_rpc_queue_monitor(dq->dsp_handle, q->dsp_id, &num_read);
+     FARF(ALWAYS, "%s: queue_monitor(0x%llx) returned 0x%x, num_read %d", __func__,
+@@ -2333,6 +2516,40 @@ AEEResult dspqueue_read(dspqueue_t queue, uint32_t *flags, uint32_t max_buffers,
+     timeout_ts = &ts;
+   }
+ 
++  if (qm_async()) {
++    // IP-540: in Queue Monitor mode no signal reaches the host; the DSP writes the response while a helper's
++    // queue_monitor call is in flight, so poll for it.
++    unsigned spins = 0;
++    for (;;) {
++      nErr =
++          dspqueue_read_noblock(queue, flags, max_buffers, num_buffers, buffers,
++                                max_message_length, message_length, message);
++      if (nErr != AEE_EWOULDBLOCK) {
++        goto bail;
++      }
++      if (q->packet_mask & 2) {
++        nErr = AEE_EINTERRUPTED;
++        goto bail;
++      }
++      if (timeout_ts) {
++        struct timespec now;
++        clock_gettime(CLOCK_REALTIME, &now);
++        if (now.tv_sec > timeout_ts->tv_sec ||
++            (now.tv_sec == timeout_ts->tv_sec && now.tv_nsec >= timeout_ts->tv_nsec)) {
++          nErr = AEE_EEXPIRED;
++          goto bail;
++        }
++      }
++      pthread_mutex_unlock(&q->packet_mutex);
++      if (++spins < 50000) {
++        sched_yield();
++      } else {
++        usleep(200);
++      }
++      pthread_mutex_lock(&q->packet_mutex);
++    }
++  }
++
+   while (1) {
+     FARF(LOW, "Queue %u wait packet", (unsigned)q->id);
+     VERIFY((nErr = wait_signal_locked(q, DSPQUEUE_SIGNAL_RESP_PACKET,
+@@ -2605,7 +2822,7 @@ static void *dspqueue_receive_signal_thread(void *arg) {
+ 
+     if (signal == -1) {
+       // Exit
+-      assert(dq->num_queues == 0);
++      assert(dq->num_queues == 0 || qm_exiting);
+       return NULL;
+     }
+ 
+diff --git a/src/fastrpc_apps_user.c b/src/fastrpc_apps_user.c
+index c052afe..b98d184 100644
+--- a/src/fastrpc_apps_user.c
++++ b/src/fastrpc_apps_user.c
+@@ -1565,8 +1565,11 @@ bail:
+   return nErr;
+ }
+ 
++void dspqueue_qm_drain_invoke(remote_handle64 h, uint32_t sc);
++
+ int remote_handle64_invoke(remote_handle64 local, uint32_t sc,
+                            remote_arg *pra) {
++  dspqueue_qm_drain_invoke(local, sc); // IP-540: no call on another handle while a queue_monitor call is in flight
+   remote_handle64 remote = 0;
+   int nErr = AEE_SUCCESS, domain = -1, ref = 0;
+   struct handle_info *h = (struct handle_info*)local;
+@@ -1930,7 +1933,10 @@ bail:
+   return nErr;
+ }
+ 
++void dspqueue_qm_drain_handle_close(void);
++
+ int remote_handle64_close(remote_handle64 handle) {
++  dspqueue_qm_drain_handle_close(); // IP-540: no handle close while a queue_monitor call is in flight
+   remote_handle64 remote = 0;
+   int domain = -1, nErr = AEE_SUCCESS, ref = 1;
+   bool start_deinit = false;
+diff --git a/src/fastrpc_mem.c b/src/fastrpc_mem.c
+index 48ba6f0..7eae08a 100644
+--- a/src/fastrpc_mem.c
++++ b/src/fastrpc_mem.c
+@@ -566,11 +566,15 @@ bail:
+   return nErr;
+ }
+ 
++void dspqueue_qm_drain_mmap(int fd, size_t length);
++
+ int fastrpc_mmap(int domain, int fd, void *vaddr, int offset, size_t length,
+                  enum fastrpc_map_flags flags) {
+   int nErr = 0, attrs = 0;
+   uint64_t vaddrout = 0;
+ 
++  dspqueue_qm_drain_mmap(fd, length); // IP-540: no map while a queue_monitor call is in flight
++
+   VERIFY(AEE_SUCCESS == (nErr = fastrpc_init_once()));
+ 
+   FARF(RUNTIME_RPC_HIGH,
+@@ -601,11 +605,15 @@ bail:
+   return nErr;
+ }
+ 
++void dspqueue_qm_drain_munmap(int fd, size_t length);
++
+ int fastrpc_munmap(int domain, int fd, void *vaddr, size_t length) {
+   int nErr = 0, dev = -1, iocErr = 0, locked = 0, ref = 0;
+   struct static_map *mNode = NULL;
+   QNode *pn, *pnn;
+ 
++  dspqueue_qm_drain_munmap(fd, length); // IP-540: no unmap while a queue_monitor call is in flight
++
+   VERIFY(AEE_SUCCESS == (nErr = fastrpc_init_once()));
+ 
+   FARF(RUNTIME_RPC_HIGH, "%s: domain %d fd %d vaddr %p length 0x%zx", __func__,
