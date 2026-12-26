@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <list>
 #include <map>
 #include <mutex>
 #include <string>
@@ -222,6 +223,42 @@ struct NpuState {
     std::vector<std::string>                              zc_skip_substrings;
     bool                                                  async_enabled   = true;
     int                                                   async_early     = 1;
+    bool                                                  plan_cache_enabled = true;
+    static constexpr size_t                               kMaxPlanCache   = 32;
+    struct CachedGroup {
+        int                   proc_idx      = -1;
+        int                   i0            = -1;
+        int                   last_node_idx = -1;
+        int                   K             = 0;
+        int                   M             = 0;
+        int                   next_i0       = 0;
+        int                   wait_at       = -1;
+        bool                  use_zc        = false;
+        bool                  is_async      = false;
+        bool                  has_scale     = false;
+        std::vector<int>      wids;
+        std::vector<int>      Ns;
+        std::vector<int>      node_indices;
+        std::vector<const void *> weight_ptrs;
+        std::vector<uint64_t> off;
+    };
+    struct CachedGraphPlan {
+        uint64_t                  sig_hash = 0;
+        int                       n_nodes  = 0;
+        int                       n_elig   = 0;
+        int                       zc_mode  = 0;
+        bool                      async_enabled = false;
+        int                       async_early   = 1;
+        int                       cpu_split_pct = 0;
+        size_t                    zc_region_bytes = 0;
+        bool                      zc_plan_ok = false;
+        size_t                    total_follower_floats = 0;
+        uint64_t                  copy_bytes = 0;
+        std::vector<CachedGroup>  groups;
+    };
+    std::list<CachedGraphPlan>                            plan_cache;
+    std::atomic<uint64_t>                                 plan_cache_hits{0};
+    std::atomic<uint64_t>                                 plan_cache_misses{0};
     std::vector<int32_t>                                  wait_head;
     std::vector<int32_t>                                  wait_next;
     std::vector<uint8_t>                                  waited;
@@ -698,7 +735,7 @@ void shutdown_locked() {
         const double id_w_ms = g_npu.id_wall_us.load(std::memory_order_relaxed) / 1000.0;
         const double id_d_ms = g_npu.id_dsp_us.load(std::memory_order_relaxed) / 1000.0;
         std::fprintf(stderr,
-            "[snapfit-npu] summary: rpcs=%llu products=%llu wall=%.1f ms dsp=%.1f ms eff=%.2f TFLOP/s cpu_split=%llu(%llu tok) zc_plans=%llu(moved=%.0f MB copy=%.0f MB) async=%llu(wait=%.1f ms fail=%llu) id_rpcs=%llu(pairs=%llu wall=%.1f ms dsp=%.1f ms)\n",
+            "[snapfit-npu] summary: rpcs=%llu products=%llu wall=%.1f ms dsp=%.1f ms eff=%.2f TFLOP/s cpu_split=%llu(%llu tok) zc_plans=%llu(moved=%.0f MB copy=%.0f MB) async=%llu(wait=%.1f ms fail=%llu) plan_cache=%llu/%llu(size=%zu) id_rpcs=%llu(pairs=%llu wall=%.1f ms dsp=%.1f ms)\n",
             static_cast<unsigned long long>(calls),
             static_cast<unsigned long long>(gops),
             wall_ms, dsp_ms, tflops,
@@ -710,6 +747,9 @@ void shutdown_locked() {
             static_cast<unsigned long long>(g_npu.async_groups.load(std::memory_order_relaxed)),
             g_npu.async_wait_us.load(std::memory_order_relaxed) / 1000.0,
             static_cast<unsigned long long>(g_npu.async_fail.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_npu.plan_cache_hits.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_npu.plan_cache_misses.load(std::memory_order_relaxed)),
+            g_npu.plan_cache.size(),
             static_cast<unsigned long long>(id_c),
             static_cast<unsigned long long>(id_p),
             id_w_ms, id_d_ms);
@@ -734,9 +774,12 @@ void shutdown_locked() {
     g_npu.wait_head.clear();
     g_npu.wait_next.clear();
     g_npu.waited.clear();
+    g_npu.plan_cache.clear();
     g_npu.zc_plan_ok = false;
     g_npu.raw_reader = nullptr;
     g_npu.raw_reader_ctx = nullptr;
+    g_npu.plan_cache_hits.store(0, std::memory_order_relaxed);
+    g_npu.plan_cache_misses.store(0, std::memory_order_relaxed);
     g_npu.zc_plans.store(0, std::memory_order_relaxed);
     g_npu.zc_moved_bytes.store(0, std::memory_order_relaxed);
     g_npu.zc_copy_bytes.store(0, std::memory_order_relaxed);
@@ -1178,8 +1221,9 @@ extern "C" bool snapfit_npu_init_model_ex(
     g_npu.verify_limit  = env_int("SNAPFIT_NPU_VERIFY", 0);
     g_npu.zc_mode       = std::max(0, std::min(3, env_int("SNAPFIT_NPU_ZC", 0)));
     g_npu.zc_regions    = std::max(2, std::min(3, env_int("SNAPFIT_NPU_ZC_REGIONS", 3)));
-    g_npu.async_enabled = env_int("SNAPFIT_NPU_ASYNC", 1) != 0;
-    g_npu.async_early   = std::max(0, std::min(16, env_int("SNAPFIT_NPU_ASYNC_EARLY", 1)));
+    g_npu.async_enabled      = env_int("SNAPFIT_NPU_ASYNC", 1) != 0;
+    g_npu.async_early        = std::max(0, std::min(16, env_int("SNAPFIT_NPU_ASYNC_EARLY", 1)));
+    g_npu.plan_cache_enabled = env_int("SNAPFIT_PLAN_CACHE", 1) != 0;
     parse_csv_substrings(std::getenv("SNAPFIT_NPU_ZC_SKIP"), g_npu.zc_skip_substrings);
     if (g_npu.cpu_split_pct > 0) {
         g_npu.zc_mode = 0;
@@ -1845,7 +1889,7 @@ extern "C" bool snapfit_npu_init_model_ex(
 
     const double elapsed_s = (now_us() - t0) / 1e6;
     std::fprintf(stderr,
-        "[snapfit-npu] ready: %zu/%zu dense + %zu/%zu exp_stacks (%.1f MiB HTP %s, %d procs, min_M=%d, group=%d, cpu_split=%d%%, IO=%zu MiB, zc=%d(%dx%zu MiB), async=%d, cache_hit=%zu) in %.2f s\n",
+        "[snapfit-npu] ready: %zu/%zu dense + %zu/%zu exp_stacks (%.1f MiB HTP %s, %d procs, min_M=%d, group=%d, cpu_split=%d%%, IO=%zu MiB, zc=%d(%dx%zu MiB), async=%d, plan_cache=%d, cache_hit=%zu) in %.2f s\n",
         g_npu.weight_map.size(),
         candidates.size(),
         g_npu.exp_map.size(),
@@ -1861,6 +1905,7 @@ extern "C" bool snapfit_npu_init_model_ex(
         g_npu.zc_regions,
         g_npu.zc_region_bytes >> 20,
         g_npu.async_enabled ? 1 : 0,
+        g_npu.plan_cache_enabled ? 1 : 0,
         cache_hits,
         elapsed_s);
 
@@ -2409,6 +2454,180 @@ extern "C" void snapfit_npu_begin_graph(const struct ggml_cgraph * cgraph) {
     }
 
     const int n_nodes = cgraph->n_nodes;
+    const bool use_plan_cache = g_npu.plan_cache_enabled &&
+                                g_npu.zc_mode == 0 &&
+                                g_npu.cpu_split_pct == 0 &&
+                                g_npu.group_enabled &&
+                                !g_npu.weight_map.empty();
+    uint64_t sig_hash = 0;
+    int n_elig = 0;
+    if (use_plan_cache) {
+        // Quick exit when this graph has no eligible dense MUL_MAT (e.g. decode M=1)
+        int first_elig = -1;
+        for (int i = 0; i < n_nodes; ++i) {
+            ggml_tensor * nd = cgraph->nodes[i];
+            if (nd && nd->op == GGML_OP_MUL_MAT && check_eligible_mul_mat(nd) != nullptr) {
+                first_elig = i;
+                break;
+            }
+        }
+        if (first_elig < 0) {
+            if (prof_t0) snapfit_profile_npu_begin_graph(snapfit_profile_now_ns() - prof_t0);
+            return;
+        }
+        // Fast structural signature: op/compute-flag/weight-ptr sequence for offload-active graphs
+        uint64_t h = 14695981039346656037ULL;
+        auto mix = [&](uint64_t v) {
+            h ^= v;
+            h *= 1099511628211ULL;
+        };
+        mix(static_cast<uint64_t>(n_nodes));
+        mix(static_cast<uint64_t>(first_elig));
+        mix(static_cast<uint64_t>(g_npu.min_m));
+        mix(static_cast<uint64_t>(g_npu.max_m));
+        for (int i = first_elig; i < n_nodes; ++i) {
+            const ggml_tensor * nd = cgraph->nodes[i];
+            if (!nd) { mix(0); continue; }
+            mix(static_cast<uint64_t>(nd->op) | ((static_cast<uint64_t>(nd->flags & GGML_TENSOR_FLAG_COMPUTE)) << 8));
+            if (nd->op == GGML_OP_MUL_MAT && nd->src[0] && nd->src[1]) {
+                mix(reinterpret_cast<uintptr_t>(nd->src[0]->data));
+                mix(static_cast<uint64_t>(nd->src[1]->ne[1]));
+                mix(nd->src[2] ? 1ULL : 0ULL);
+                if (check_eligible_mul_mat(const_cast<ggml_tensor *>(nd)) != nullptr) {
+                    ++n_elig;
+                }
+            }
+        }
+        sig_hash = h;
+
+        for (auto it = g_npu.plan_cache.begin(); it != g_npu.plan_cache.end(); ++it) {
+            if (it->sig_hash != sig_hash ||
+                it->n_nodes != n_nodes ||
+                it->n_elig != n_elig ||
+                it->zc_mode != g_npu.zc_mode ||
+                it->async_enabled != g_npu.async_enabled ||
+                it->async_early != g_npu.async_early ||
+                it->cpu_split_pct != g_npu.cpu_split_pct ||
+                it->zc_region_bytes != g_npu.zc_region_bytes) {
+                continue;
+            }
+            // Revalidate every cached group/node pointer, shape, weight binding, and buffer before replay
+            bool valid = true;
+            for (const auto & cg : it->groups) {
+                if (cg.i0 < 0 || cg.i0 >= n_nodes || cg.node_indices.empty() || cg.proc_idx < 0 ||
+                    cg.proc_idx >= static_cast<int>(g_npu.procs.size()) ||
+                    !g_npu.procs[static_cast<size_t>(cg.proc_idx)].iobuf) {
+                    valid = false;
+                    break;
+                }
+                const ggml_tensor * lead = cgraph->nodes[cg.i0];
+                if (!lead || lead->op != GGML_OP_MUL_MAT || !lead->src[0] || !lead->src[1] ||
+                    lead->src[0]->data != cg.weight_ptrs[0] ||
+                    static_cast<int>(lead->src[1]->ne[1]) != cg.M ||
+                    static_cast<int>(lead->src[0]->ne[0]) != cg.K ||
+                    static_cast<int>(lead->src[0]->ne[1]) != cg.Ns[0]) {
+                    valid = false;
+                    break;
+                }
+                const ggml_tensor * shared_x = lead->src[1];
+                bool any_scale = false;
+                for (size_t p = 0; p < cg.node_indices.size(); ++p) {
+                    const int ni = cg.node_indices[p];
+                    if (ni < 0 || ni >= n_nodes) { valid = false; break; }
+                    const ggml_tensor * cur = cgraph->nodes[ni];
+                    if (!cur || cur->op != GGML_OP_MUL_MAT || !cur->src[0] || !cur->src[1] ||
+                        cur->src[0]->data != cg.weight_ptrs[p] ||
+                        cur->src[1] != shared_x ||
+                        static_cast<int>(cur->src[0]->ne[0]) != cg.K ||
+                        static_cast<int>(cur->src[0]->ne[1]) != cg.Ns[p]) {
+                        valid = false;
+                        break;
+                    }
+                    if (cur->src[2] != nullptr) any_scale = true;
+                }
+                if (!valid || any_scale != cg.has_scale) { valid = false; break; }
+                if (cg.is_async && (cg.wait_at <= cg.last_node_idx || cg.wait_at >= n_nodes)) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid) continue;
+
+            // Replay hit: promote MRU and materialize fresh GroupPlan + maps
+            if (it != g_npu.plan_cache.begin()) {
+                g_npu.plan_cache.splice(g_npu.plan_cache.begin(), g_npu.plan_cache, it);
+            }
+            const auto & hit = g_npu.plan_cache.front();
+            const int G = static_cast<int>(hit.groups.size());
+            g_npu.groups.reserve(static_cast<size_t>(G));
+            size_t cache_cursor = 0;
+            if (hit.async_enabled && hit.zc_plan_ok && G > 0) {
+                g_npu.wait_head.assign(static_cast<size_t>(n_nodes), -1);
+                g_npu.wait_next.assign(static_cast<size_t>(G), -1);
+                g_npu.waited.assign(static_cast<size_t>(G) * static_cast<size_t>(g_npu.wait_n_th), 0);
+            }
+            for (int gi = 0; gi < G; ++gi) {
+                const auto & cg = hit.groups[static_cast<size_t>(gi)];
+                GroupPlan plan;
+                plan.proc_idx      = cg.proc_idx;
+                plan.i0            = cg.i0;
+                plan.last_node_idx = cg.last_node_idx;
+                plan.K             = cg.K;
+                plan.M             = cg.M;
+                plan.next_i0       = cg.next_i0;
+                plan.wait_at       = cg.wait_at;
+                plan.use_zc        = cg.use_zc;
+                plan.zc_x          = false;
+                plan.is_async      = cg.is_async;
+                plan.x             = cgraph->nodes[cg.i0]->src[1];
+                plan.wids          = cg.wids;
+                plan.Ns            = cg.Ns;
+                plan.node_indices  = cg.node_indices;
+                plan.off           = cg.off;
+                plan.zc_y.assign(cg.node_indices.size(), false);
+                plan.weights.reserve(cg.node_indices.size());
+                plan.nodes.reserve(cg.node_indices.size());
+                for (size_t p = 0; p < cg.node_indices.size(); ++p) {
+                    ggml_tensor * nd = cgraph->nodes[cg.node_indices[p]];
+                    const auto wit = g_npu.weight_map.find(cg.weight_ptrs[p]);
+                    plan.weights.push_back(wit != g_npu.weight_map.end() ? &wit->second : nullptr);
+                    plan.nodes.push_back(nd);
+                    if (p >= 1) {
+                        FollowerLookup fl;
+                        fl.group_idx = gi;
+                        fl.slot      = static_cast<int>(p);
+                        fl.cache_off = cache_cursor;
+                        fl.N         = cg.Ns[p];
+                        fl.M         = cg.M;
+                        fl.use_zc    = cg.is_async;
+                        fl.is_async  = cg.is_async;
+                        fl.completed = false;
+                        g_npu.follower_map.emplace(nd, fl);
+                        cache_cursor += static_cast<size_t>(cg.M) * static_cast<size_t>(cg.Ns[p]);
+                    }
+                }
+                g_npu.leader_idx_map.emplace(cgraph->nodes[cg.i0], gi);
+                if (plan.is_async && !g_npu.wait_head.empty()) {
+                    g_npu.wait_next[static_cast<size_t>(gi)] = g_npu.wait_head[static_cast<size_t>(plan.wait_at)];
+                    g_npu.wait_head[static_cast<size_t>(plan.wait_at)] = gi;
+                }
+                g_npu.groups.push_back(std::move(plan));
+            }
+            g_npu.zc_plan_ok = hit.zc_plan_ok;
+            if (hit.zc_plan_ok) {
+                g_npu.zc_plans.fetch_add(1, std::memory_order_relaxed);
+                g_npu.zc_copy_bytes.fetch_add(hit.copy_bytes, std::memory_order_relaxed);
+            }
+            if (hit.total_follower_floats > g_npu.group_cache.size()) {
+                g_npu.group_cache.resize(hit.total_follower_floats);
+            }
+            g_npu.plan_cache_hits.fetch_add(1, std::memory_order_relaxed);
+            if (prof_t0) snapfit_profile_npu_begin_graph(snapfit_profile_now_ns() - prof_t0);
+            return;
+        }
+        g_npu.plan_cache_misses.fetch_add(1, std::memory_order_relaxed);
+    }
+
     std::unordered_set<const ggml_tensor *> assigned;
     size_t total_follower_floats = 0;
 
@@ -2492,6 +2711,52 @@ extern "C" void snapfit_npu_begin_graph(const struct ggml_cgraph * cgraph) {
 
     if (total_follower_floats > g_npu.group_cache.size()) {
         g_npu.group_cache.resize(total_follower_floats);
+    }
+    if (use_plan_cache && !g_npu.groups.empty()) {
+        NpuState::CachedGraphPlan entry;
+        entry.sig_hash              = sig_hash;
+        entry.n_nodes               = n_nodes;
+        entry.n_elig                = n_elig;
+        entry.zc_mode               = g_npu.zc_mode;
+        entry.async_enabled         = g_npu.async_enabled;
+        entry.async_early           = g_npu.async_early;
+        entry.cpu_split_pct         = g_npu.cpu_split_pct;
+        entry.zc_region_bytes       = g_npu.zc_region_bytes;
+        entry.zc_plan_ok            = g_npu.zc_plan_ok;
+        entry.total_follower_floats = total_follower_floats;
+        entry.groups.reserve(g_npu.groups.size());
+        for (const auto & g : g_npu.groups) {
+            NpuState::CachedGroup cg;
+            cg.proc_idx      = g.proc_idx;
+            cg.i0            = g.i0;
+            cg.last_node_idx = g.last_node_idx;
+            cg.K             = g.K;
+            cg.M             = g.M;
+            cg.next_i0       = g.next_i0;
+            cg.wait_at       = g.wait_at;
+            cg.use_zc        = g.use_zc;
+            cg.is_async      = g.is_async;
+            cg.wids          = g.wids;
+            cg.Ns            = g.Ns;
+            cg.node_indices  = g.node_indices;
+            cg.off           = g.off;
+            cg.weight_ptrs.reserve(g.nodes.size());
+            bool any_scale = false;
+            for (const ggml_tensor * nd : g.nodes) {
+                cg.weight_ptrs.push_back(nd && nd->src[0] ? nd->src[0]->data : nullptr);
+                if (nd && nd->src[2] != nullptr) any_scale = true;
+            }
+            cg.has_scale = any_scale;
+            entry.copy_bytes += static_cast<uint64_t>(g.K) * static_cast<uint64_t>(g.M) * sizeof(float);
+            for (int fn : g.Ns) {
+                entry.copy_bytes += static_cast<uint64_t>(fn) * static_cast<uint64_t>(g.M) * sizeof(float);
+            }
+            entry.groups.push_back(std::move(cg));
+        }
+        g_npu.plan_cache.push_front(std::move(entry));
+        while (g_npu.plan_cache.size() > NpuState::kMaxPlanCache) {
+            g_npu.plan_cache.pop_back();
+        }
     }
     if (prof_t0) snapfit_profile_npu_begin_graph(snapfit_profile_now_ns() - prof_t0);
 }
